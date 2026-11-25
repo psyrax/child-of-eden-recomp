@@ -20,7 +20,9 @@
 
 #include <rex/ppc/hook.h>
 
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -171,6 +173,11 @@ VrApi& Api() {
   static bool resolved = false, requested = [] { const char* e = std::getenv("EDEN_VR_OPENXR"); return e && *e == '1'; }();
   static u32 attempts = 0;
   if (!requested || resolved || (attempts++ % 30) != 0) return a;
+#ifdef _WIN32
+  // The headset output (OpenXR) is Linux-only for now: on Windows the functions stay null and VR stays off.
+  resolved = true;
+  std::fprintf(stderr, "[vr] EDEN_VR_OPENXR is not supported on Windows yet\n");
+#else
   if (void* h = dlopen("librexgpu-xenos-vulkan.so", RTLD_LAZY | RTLD_NOLOAD)) {
     a.mark_eye2 = reinterpret_cast<void (*)(int, const RexVrView*)>(dlsym(h, "rex_vr_mark_eye2"));
     a.state = reinterpret_cast<int (*)(RexVrState*)>(dlsym(h, "rex_vr_state"));
@@ -178,6 +185,7 @@ VrApi& Api() {
     std::fprintf(stderr, "[vr] link to the headset output: mark_eye2=%d state=%d%s\n", a.mark_eye2 != nullptr,
                  a.state != nullptr, a.state ? "" : " (this SDK build has no OpenXR: build with tools/build/build_xr.sh)");
   }
+#endif
   return a;
 }
 // State of the frame in progress (touched by the camera hook and the end-of-frame hook, on the game's main thread).
