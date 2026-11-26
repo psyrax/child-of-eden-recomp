@@ -1,0 +1,95 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 2bee9da..a525299 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -4262,6 +4262,30 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size)
+   readback.submission_written[write_index] = GetCurrentSubmission();
+   readback.written_size[write_index] = total_size;
+ 
++  // eden: remember what the ranges held before this export, so that when the copy comes back
++  // (one export later, or more with the lazy readback) only the words the GPU changed are
++  // written to guest memory. The ranges also hold CPU-owned fields, and copying the whole
++  // range back reverted them to old values: Beauty, Passion, Journey and Hope crashed
++  // within minutes with the fast path and did not with the synchronous one.
++  const bool changed_only = GetXenosSettings().readback_memexport_changed_only.Get();
++  std::vector<u8>& issue_snapshot = readback.snapshots[write_index];
++  if (changed_only) {
++    issue_snapshot.resize(total_size);
++    u32 snapshot_offset = 0;
++    for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
++      if (const u8* guest = GetPhysicalForWrite(physical_memory_,
++                                                memexport_range.base_address_dwords << 2,
++                                                memexport_range.size_bytes)) {
++        std::memcpy(issue_snapshot.data() + snapshot_offset, guest, memexport_range.size_bytes);
++      } else {
++        std::memset(issue_snapshot.data() + snapshot_offset, 0, memexport_range.size_bytes);
++      }
++      snapshot_offset += memexport_range.size_bytes;
++    }
++  } else {
++    issue_snapshot.clear();
++  }
++
+   CheckSubmissionFenceAndDeviceLoss(0);
+   bool previous_slot_ready =
+       readback.buffers[read_index] != VK_NULL_HANDLE &&
+@@ -4293,13 +4317,29 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size)
+   dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range);
+ 
+   const u8* readback_bytes = reinterpret_cast<const u8*>(readback.mapped_data[read_index]);
++  const std::vector<u8>& delivered_snapshot = readback.snapshots[read_index];
++  const u8* snapshot_bytes =
++      (changed_only && delivered_snapshot.size() >= total_size) ? delivered_snapshot.data() : nullptr;
+   for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
+     if (u8* memexport_destination =
+             GetPhysicalForWrite(physical_memory_, memexport_range.base_address_dwords << 2,
+                                 memexport_range.size_bytes)) {
+-      std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
++      if (snapshot_bytes) {
++        // Exports are made of 32-bit words: write back only the ones the GPU changed.
++        const u32 words = memexport_range.size_bytes >> 2;
++        for (u32 i = 0; i < words; ++i) {
++          if (std::memcmp(readback_bytes + (i << 2), snapshot_bytes + (i << 2), 4) != 0) {
++            std::memcpy(memexport_destination + (i << 2), readback_bytes + (i << 2), 4);
++          }
++        }
++      } else {
++        std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
++      }
+     }
+     readback_bytes += memexport_range.size_bytes;
++    if (snapshot_bytes) {
++      snapshot_bytes += memexport_range.size_bytes;
++    }
+   }
+ 
+   readback.current_index = read_index;
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index 80f1c21..2d82b3d 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -469,6 +469,8 @@ class VulkanCommandProcessor : public CommandProcessor {
+     u32 sizes[2] = {0, 0};
+     u64 submission_written[2] = {0, 0};
+     u32 written_size[2] = {0, 0};
++    // eden: guest memory of the exported ranges when each slot was issued (memexport only).
++    std::vector<u8> snapshots[2];
+     u32 current_index = 0;
+     u64 last_used_frame = 0;
+   };
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 6436806..dc2306d 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -83,6 +83,11 @@ class XenosSettings : public SettingOwner {
+               "With the fast memexport readback, never wait for the GPU: when the previous copy is "
+               "not finished yet, keep the data already in guest memory and pick the copy up on a "
+               "later draw. The CPU sees memexport data a few frames late instead of stalling");
++  REX_SETTING(bool, readback_memexport_changed_only, true,
++              "With the fast memexport readback, copy back to guest memory only the words the GPU "
++              "changed, comparing against a snapshot of the range taken when the export was issued. "
++              "The fast path delivers data that is at least one export old: copying the whole range "
++              "reverts whatever the title wrote there from the CPU in the meantime");
+   REX_SETTING(
+       bool, async_shader_compilation, true,
+       "Compile shaders and create pipelines asynchronously in background threads. This reduces "
