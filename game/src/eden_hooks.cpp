@@ -1690,3 +1690,53 @@ REX_HOOK_RAW(sub_82E5DF40) {
   if (std::chrono::steady_clock::now() - wait_start < std::chrono::microseconds(o.spin_us)) return;
   std::this_thread::sleep_for(std::chrono::microseconds(o.sleep_us));
 }
+
+// --- Memexport readback only in the levels that need it ---
+// The readback (gpu.xenos.readback_memexport) is needed in Evolution: without it the whale's projectiles spawn at the
+// world origin. With it, the late copy of the fast path eventually crashes Beauty, Journey and Hope (usually after
+// several minutes), and the synchronous path drops to 30-53 fps. So it is turned on when a level of the list loads
+// and off when any other stage loads. sub_82D88D60 loads the pending stage; r6 is its name ("evolution::"), the
+// std::string at StageManager+512 that jumpStage sub_82D88F88 reads.
+//   EDEN_READBACK_LEVELS=evolution   (default) comma separated list; "all" leaves the setting as given on the command
+//                                    line, and so does "none" (use the command line option to turn it off).
+#include <rex/settings_registry.h>
+namespace {
+const char* ReadbackLevels() {
+  static const char* v = [] { const char* e = std::getenv("EDEN_READBACK_LEVELS"); return (e && *e) ? e : "evolution"; }();
+  return v;
+}
+bool LevelInList(const char* list, const char* level) {
+  const size_t n = std::strlen(level);
+  for (const char* p = list; *p;) {
+    const char* q = std::strchr(p, ',');
+    const size_t len = q ? static_cast<size_t>(q - p) : std::strlen(p);
+    if (len == n && std::strncmp(p, level, n) == 0) return true;
+    if (!q) break;
+    p = q + 1;
+  }
+  return false;
+}
+}  // namespace
+REX_HOOK_RAW(sub_82D88D60) {
+  const u32 name_g = ctx.r6.u32;
+  char level[48] = {};
+  if (name_g >= 0x10000 && name_g < 0xF0000000u) {
+    const char* s = reinterpret_cast<const char*>(REX_RAW_ADDR(name_g));
+    for (size_t i = 0; i + 1 < sizeof(level) && s[i] >= 0x20 && s[i] < 0x7F; ++i) level[i] = s[i];
+  }
+  if (char* sep = std::strstr(level, "::")) *sep = 0;  // arrives as "evolution::" (stage::area)
+  if (!level[0]) {  // the other call, with no name: not a stage change
+    __imp__sub_82D88D60(ctx, base);
+    return;
+  }
+  const char* list = ReadbackLevels();
+  if (std::strcmp(list, "all") != 0 && std::strcmp(list, "none") != 0) {
+    const bool on = LevelInList(list, level);
+    auto r = ::rex::GetSettingsRegistry().SetText("gpu.xenos.readback_memexport", on ? "true" : "false");
+    std::fprintf(stderr, "[eden] stage '%s': memexport readback %s%s\n", level, on ? "ON" : "off",
+                 r ? "" : " (could not change the setting)");
+  } else {
+    std::fprintf(stderr, "[eden] stage '%s' (memexport readback left as given: %s)\n", level, list);
+  }
+  __imp__sub_82D88D60(ctx, base);
+}

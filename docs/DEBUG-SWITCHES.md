@@ -13,6 +13,7 @@ guards, the video file-read fix, and the D3D wait sleep with its defaults).
 
 | Variable | Default | What it does |
 |---|---|---|
+| `EDEN_READBACK_LEVELS` | `evolution` | Comma separated stages where `gpu.xenos.readback_memexport` is turned on when they load; every other stage turns it off. Evolution needs it (the whale's projectiles), and in Beauty, Journey and Hope the late copy eventually crashes the game. `all` or `none`: leave the setting as given on the command line. Each change prints `[eden] stage '<name>': memexport readback ON/off`. |
 | `EDEN_WAIT_SLEEP_US` | `200` | Microseconds each iteration of the game's D3D command-ring wait loop (`sub_82E5DF40`) sleeps once the spin phase is over. `0` keeps the game's original busy spin. |
 | `EDEN_WAIT_SPIN_US` | `50` | Microseconds a D3D wait keeps spinning (original behavior) before it starts sleeping. |
 | `EDEN_STUTTER_DIAG` | off | `<ms>`: for every frame longer than `<ms>` prints one `[eden] stutter` line splitting the frame into game work, swap time and time spent waiting for the GPU, with a monotonic timestamp (`mono=`). Only the thread that calls swap is counted. |
