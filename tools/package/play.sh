@@ -10,6 +10,7 @@
 #   ./play.sh --gyro          the controller's gyro moves the reticle (added to the stick). --gyro=2 doubles the sensitivity;
 #                             --gyro-invert-x / --gyro-invert-y flip the direction; --gyro-roll also uses the sideways tilt
 #   ./play.sh --hz=120        EXPERIMENTAL: the game produces 120 real frames on a 120 Hz display (some sequences run faster)
+#   ./play.sh --skip-warnings  skips the three warning screens of the boot (health and autosave, about 15 s)
 #   In game, with a keyboard: F4 = settings menu ("Save to config" stores them in bin/eden.toml), F3 = frame counter.
 #   anything else is passed straight to the game (e.g. --log.level=debug)
 set -u
@@ -26,6 +27,7 @@ has_vulkan=no; for v in /usr/lib/libvulkan.so.1 /usr/lib64/libvulkan.so.1 /usr/l
 extra=();
 for a in "$@"; do case "$a" in
   --windowed) extra+=(--ui.fullscreen=false);;
+  --skip-warnings) export EDEN_SKIP_WARNINGS=1;;
   --keyboard) extra+=(--hid.mnk_mode=true);;
   --fxaa) extra+=(--gpu.xenos.swap_post_effect=fxaa);;
   --fxaa=extreme) extra+=(--gpu.xenos.swap_post_effect=fxaa_extreme);;

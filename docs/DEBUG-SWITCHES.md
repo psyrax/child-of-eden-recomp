@@ -13,6 +13,7 @@ guards, the video file-read fix, and the D3D wait sleep with its defaults).
 
 | Variable | Default | What it does |
 |---|---|---|
+| `EDEN_SKIP_WARNINGS` | off | `1`: skips the three warning screens of the boot (health x2 and autosave, about 15 s); logos, opening movie and title are untouched. `diag`: skips nothing and prints every state change of the boot sequence with its time. |
 | `EDEN_READBACK_LEVELS` | `evolution` | Comma separated stages where `gpu.xenos.readback_memexport` is turned on when they load; every other stage turns it off. Evolution needs it (the whale's projectiles), and in Beauty, Journey and Hope the late copy eventually crashes the game. `all` or `none`: leave the setting as given on the command line. Each change prints `[eden] stage '<name>': memexport readback ON/off`. |
 | `EDEN_WAIT_SLEEP_US` | `200` | Microseconds each iteration of the game's D3D command-ring wait loop (`sub_82E5DF40`) sleeps once the spin phase is over. `0` keeps the game's original busy spin. |
 | `EDEN_WAIT_SPIN_US` | `50` | Microseconds a D3D wait keeps spinning (original behavior) before it starts sleeping. |
