@@ -129,6 +129,15 @@ The debug environment variables are listed in [docs/DEBUG-SWITCHES.md](docs/DEBU
 - [docs/analysis/](docs/analysis/) — dated investigations: exception tables, thread exit, GPU startup, XMA audio, VR stages.
 - [docs/DEVLOG.md](docs/DEVLOG.md) — the complete engineering log, including what did not work.
 
+## AI disclosure
+
+This project is developed with an AI coding agent (Claude Code) directed by a person: the analysis, the hooks, the
+runtime patches, the tools and most of this documentation were written by the agent. What decides whether a change is
+right is not the agent's word but measurements on real hardware: a scripted bot has to finish all six archives on the
+build machine at 60 fps without a crash, the frame-time and stutter logs are compared before and after each change, and
+a person plays the result on a ROG Ally (Matrix and Evolution completed so far). `docs/DEVLOG.md` keeps the record,
+including the hypotheses that turned out wrong.
+
 ## License and credits
 
 Our own scripts, tools, hooks and documentation are under the MIT license (see [LICENSE](LICENSE)). The files in
