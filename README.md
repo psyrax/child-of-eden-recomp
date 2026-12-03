@@ -1,7 +1,7 @@
 # Child of Eden — static recompilation for Linux
 
-> **Current stage: bug hunting — help wanted.** The game boots and is playable, and the first archive (Matrix) now
-> seems to play without known bugs on a ROG Ally. The other archives still have problems that only show up when a
+> **Current stage: bug hunting — help wanted.** The game boots and is playable, and the first two archives (Matrix and
+> Evolution) have been played from start to finish by a person on a ROG Ally. The other archives still have problems that only show up when a
 > person plays them (the first one found this way, hits from projectiles coming from outside the view in Evolution,
 > is fixed by patch 0006). If you build this with your own copy of the game and find a bug, please
 > [open an issue](../../issues) with the archive, what you saw, your GPU/driver and the `logs/` file of that session —
@@ -26,9 +26,11 @@ Measured on the development machines (an x86_64 Linux PC with a Radeon RX 9070 X
 - Boots, renders, plays audio, saves, and is playable with a controller at 60 fps (1280x720 internal; `--scale=2`
   renders at 2560x1440).
 - All six archives (Matrix, Evolution, Beauty, Passion, Journey, Hope) have been completed on the build machine by
-  the test bot **with debug cheats** (invincibility and auto-aim). No level has been verified end to end by a person
-  without cheats.
-- Playtested on a ROG Ally. A fix for 30 fps drops on battery was verified there.
+  the test bot **with debug cheats** (invincibility and auto-aim).
+- **Matrix and Evolution have been completed by a person** on a ROG Ally (2026-12-03). The other four archives have
+  not been played end to end by a person yet.
+- Playtested on a ROG Ally. A fix for 30 fps drops on battery was verified there. Known issue: on battery the frame
+  rate drops when the final boss of Evolution fills the screen; it is a GPU limit (see `docs/DEVLOG.md`, 2026-12-03).
 - Controller mode only. Kinect is not supported in the playable package (Kinect imports are stubs).
 - In-game settings menu (hold START for about a second) in English, Spanish, French, German, Italian, Portuguese
   and Japanese; the translations have not been reviewed by native speakers.
