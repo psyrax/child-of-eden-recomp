@@ -6,6 +6,29 @@ Paths and script names were mapped to this repository's layout; commit hashes me
 private development history and the local SDK working tree, and do not resolve here. Screenshots, videos and logs
 cited as evidence are not published. For the current state see [ARCHITECTURE.md](ARCHITECTURE.md).
 
+# 2026-12-03: frame drops on the Evolution final boss (the phoenix) are a GPU limit
+
+- Report from the handheld, on battery: frame drops when the phoenix flies close to the camera.
+- Evolution is the only level that runs with the memexport readback on (`EDEN_READBACK_LEVELS`), so that was the first
+  suspect. It is not the cause.
+- Full Evolution with the bot (`EDEN_INVINCIBLE=1 EDEN_AUTOAIM=1 EDEN_STUTTER_DIAG=25`, 1280x720), three runs:
+
+  | GPU | Readback | Boss section | Frames over 25 ms in the boss |
+  |---|---|---|---|
+  | RX 9070 XT | on | 60.0 fps, worst frame 18 ms | 0 |
+  | Radeon 740M (integrated, Phoenix2) | on | 54.1 / 53.8 fps | 723 |
+  | Radeon 740M | off (`EDEN_READBACK_LEVELS=none`) | 53.8 / 52.9 fps | 798 |
+
+- On the 740M, 708 of 723 (and 777 of 798) long frames are dominated by waiting for the GPU: on average 9 ms of game
+  work and 24 ms of GPU wait. The rest of the level holds 60 fps on the same GPU.
+- So the boss is fill-rate bound (large blended surfaces, particles and bloom covering the screen), and a handheld on
+  battery runs out of GPU there. Rendering is already at the console's native 1280x720, so there is no lower scale.
+- To run a test on a second GPU of the build machine: `DOCKER_EXTRA="-e MESA_VK_DEVICE_SELECT=<vendor>:<device>
+  -e MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1" GS_EXTRA="--prefer-vk-device <vendor>:<device>"` with
+  `tools/test/run.sh`; check the `Vulkan device` line of the run log to confirm which one the game picked.
+- **Not done:** which pass of the boss is the expensive one. **Not verified:** the handheld itself (it was out of reach);
+  the 740M is a smaller GPU of the same family, used as a stand-in.
+
 # 2026-11-24 (3): the Opus warning in video 530 is harmless
 
 - No prior plan entry: this was a read-only diagnosis on the build machine, left over as a pending item.
