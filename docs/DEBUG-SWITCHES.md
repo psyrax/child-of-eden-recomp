@@ -1,6 +1,6 @@
 # Debug switches
 
-Environment variables read by the game hooks (`game/src/eden_hooks.cpp`) and by our runtime patches
+Environment variables read by the game hooks (`game/src/eden_*.cpp`) and by our runtime patches
 (`patches/sdk/`). All of them are off unless set; none is needed to play. `tools/test/run.sh` forwards them into
 the test container.
 

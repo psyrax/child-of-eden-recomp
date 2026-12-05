@@ -149,7 +149,7 @@ flowchart LR
 ## Where each piece lives
 | Piece | Path |
 |---|---|
-| Game project: hooks (`src/eden_hooks.cpp`), `src/main.cpp`, CMake files, codegen manifest (`eden_manifest.toml`) | `game/` |
+| Game project: hooks (`src/eden_*.cpp`, split by topic; `src/eden_names.h` maps each hooked `sub_` to a readable name), `src/main.cpp`, CMake files, codegen manifest (`eden_manifest.toml`) | `game/` |
 | Our patches to the runtime (rexglue-sdk v0.11.0) | `patches/sdk/` |
 | gamescope patch for PipeWire capture | `patches/gamescope/` |
 | Disc extraction and XEX inspection | `tools/extract/` |
@@ -178,15 +178,16 @@ memory and vertex-stream fixes (invalid reserved memory seen by the GPU, unassig
 robustness fixes (wait diagnostics, a null string buffer, disassembly of a shader with an unnamed vertex format); and
 the OpenXR output for the experimental VR fork.
 
-Experimental VR fork: hooks in `game/src/eden_hooks.cpp`; OpenXR output in the SDK patches; build with
+Experimental VR fork: hooks in `game/src/eden_vr.cpp` and `game/src/eden_kinect.cpp`; OpenXR output in the SDK patches; build with
 `tools/build/build_xr.sh` into `work/build-xr/`; WiVRn server built with `tools/build/build_wivrn.sh` (image
 `eden-recomp:wivrn`); Quest launcher `tools/vr/quest.sh`.
 
 ### Debug switches for the bot (off unless their variable is set)
 The full list, derived from the code, is in `docs/DEBUG-SWITCHES.md`.
-- In `game/src/eden_hooks.cpp`: `EDEN_INVINCIBLE`; `EDEN_AUTOAIM` (moves the reticle onto the target and requests the
+- In `game/src/eden_player.cpp`: `EDEN_INVINCIBLE`; `EDEN_AUTOAIM` (moves the reticle onto the target and requests the
   left stick so the view follows it); `EDEN_DAMAGE=N` (multiplies damage to targets with more than 1000 health;
-  Journey needs 20); `EDEN_VIDEO_TRACE=1` (trace of the WMV player); `EDEN_AIM_TEST` (camera diagnostics).
+  Journey needs 20); `EDEN_AIM_TEST` (camera diagnostics). In `game/src/eden_video.cpp`: `EDEN_VIDEO_TRACE=1` (trace
+  of the WMV player).
 - GPU diagnostics in the SDK patches: `EDEN_GPU_CLEAR`, `EDEN_GPU_WATCH` (memory patch) and `EDEN_GPU_DRAWS` (dumps the
   last 8192 draws if the GPU device is lost), `EDEN_GPU_SKIP="hash,…"` (does not draw anything that uses that shader),
   `EDEN_GPU_VFETCH=hash` (prints the vertex fetch constants).
@@ -238,7 +239,7 @@ The full list, derived from the code, is in `docs/DEBUG-SWITCHES.md`.
 - **File reads complete instantly (2026-11-21).** On the console an asynchronous read stays "pending" and the game
   collects the bytes with `GetOverlappedResult`; here `ReadFile` returns success immediately. The game's video player
   (`sub_8292A118`) did not pass a bytes-read pointer and was left with 0: a video in area 5 of Journey left the image
-  black forever. It was fixed with a hook that copies the bytes from the `OVERLAPPED` (in `eden_hooks.cpp`), instead
+  black forever. It was fixed with a hook that copies the bytes from the `OVERLAPPED` (in `eden_video.cpp`), instead
   of making every `NtReadFile` answer "pending", which would touch the whole game. If another game system shows "read 0
   bytes" with a healthy file, suspect this same pattern. Diagnostics: `EDEN_VIDEO_TRACE=1`.
 
@@ -277,7 +278,7 @@ The full list, derived from the code, is in `docs/DEBUG-SWITCHES.md`.
 - 39 imports are stubs in the SDK (Kinect, profile, `LDI*`, `XamCache*`); 2 textures with `type` 0 are drawn
   transparent (`docs/analysis/gpu-startup.md`); the `save:` probe warns `no mount covers` with no effect.
 - **VR (Quest 2), experimental fork:** there is no playable VR mode in the package. In the development build on the
-  build machine, everything off by default (`game/src/eden_hooks.cpp`, `EDEN_VR_*` variables): Kinect mode without a
+  build machine, everything off by default (`game/src/eden_vr.cpp` and `eden_kinect.cpp`, `EDEN_VR_*` variables): Kinect mode without a
   sensor with synthetic hands (by position or by angle and trigger), stereo alternating one eye per frame, and headset
   output through OpenXR (SDK patches, separate build `work/build-xr`, tested against Monado with a simulated headset:
   120 fps, 60 pairs/s). Head tracking and controller poses exist (stage 4) but only against the simulated headset;

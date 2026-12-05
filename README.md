@@ -118,7 +118,7 @@ The debug environment variables are listed in [docs/DEBUG-SWITCHES.md](docs/DEBU
 
 | Path | Contents |
 |---|---|
-| `game/` | Codegen manifest, CMake project and `src/eden_hooks.cpp` (our hooks: bot cheats, D3D wait, VR experiments) |
+| `game/` | Codegen manifest, CMake project and `src/eden_*.cpp` (our hooks, split by topic: bot cheats, D3D wait, VR experiments; readable names of the game functions in `src/eden_names.h`) |
 | `patches/sdk/` | Our changes to rexglue-sdk v0.11.0, as a patch series (see [patches/README.md](patches/README.md)) |
 | `patches/gamescope/` | A gamescope fix needed to record video through PipeWire |
 | `tools/extract`, `tools/analysis` | Disc extraction and static-analysis helpers for the executable |

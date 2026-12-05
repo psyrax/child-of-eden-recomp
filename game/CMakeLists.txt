@@ -16,7 +16,15 @@ endif ()
 rexglue_project(eden OUTPUT_DIR generated/default)
 
 # Host sources. src/main.cpp stays on the executable.
-set(EDEN_HOST_SOURCES src/eden_hooks.cpp)
+# Hooks, split by topic (shared declarations in src/eden_common.h, readable game function names in src/eden_names.h).
+set(EDEN_HOST_SOURCES
+  src/eden_vr.cpp
+  src/eden_kinect.cpp
+  src/eden_audio_xma.cpp
+  src/eden_player.cpp
+  src/eden_video.cpp
+  src/eden_gpu.cpp
+  src/eden_levels.cpp)
 
 # OBJECT and never STATIC, an archive drops the REX_EXPORT symbols.
 add_library(eden_common OBJECT ${EDEN_HOST_SOURCES})
