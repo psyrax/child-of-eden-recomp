@@ -6,6 +6,24 @@ Paths and script names were mapped to this repository's layout; commit hashes me
 private development history and the local SDK working tree, and do not resolve here. Screenshots, videos and logs
 cited as evidence are not published. For the current state see [ARCHITECTURE.md](ARCHITECTURE.md).
 
+# 2026-12-06: one patch series for Linux and Windows; HDR output (patches 0009-0016)
+
+- **Why.** The Windows build had been carrying its own patches on top of the public series (D3D12 diagnostics, the
+  D3D12 port of the memexport readback fixes and the HDR prototype), and it was missing 0008. Linux had never built
+  the D3D12 side. Before tagging a release both platforms should build from the same files.
+- **What changed.** The Windows patches are now 0009-0016 of the public series. 0009-0011 only touch the D3D12
+  backend (stutter diagnostics; 0006/0007 ported to D3D12). 0012-0016 are the HDR output: the game renders its scene
+  in FP16 but its last full-resolution pass (`fs_Merge3Weight`) writes an 8-bit target, which clips the highlights.
+  With `EDEN_HDR=1` that pass, and every draw over it, is repeated into a host-only FP16 "shadow" texture that the
+  game never sees, and a compose pass places it over the SDR image into an scRGB swap chain. Off by default; without
+  the variable none of this code runs.
+- **Verified.** The series 0001-0016 applies cleanly to rexglue-sdk v0.11.0. Linux: full build with this
+  repository's game code, 0 compiler warnings, 45 s boot. Windows: SDK and game rebuilt from the same series, 45 s
+  boot with Vulkan and with D3D12. HDR was seen on a real HDR monitor on Windows. On Linux the Vulkan HDR path was
+  measured headless (gamescope with forced HDR): scRGB swap chain, 60 fps, and with `EDEN_HDR` unset no change at all.
+- **Not yet.** The Windows build scripts and launcher are still not in this repository; no HDR test on a Linux HDR
+  display.
+
 # 2026-12-04/05: batched memexport readback copies (patch 0008) and hooks split by topic
 
 - **Cost of the phoenix, measured on the GPU.** A per-pass GPU timestamp diagnostic (kept out of this repository)
