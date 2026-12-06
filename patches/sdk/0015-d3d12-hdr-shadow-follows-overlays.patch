@@ -1,0 +1,392 @@
+eden: HDR, D3D12: the shadow also follows the draws over the final merge, with the same depth/stencil test
+
+Only with EDEN_HDR=1. Apply after 0014.
+- After fs_Merge3Weight, every later draw into the same render target (same RenderTargetKey: EDRAM base, pitch,
+  format, 1x MSAA) is also shadowed into the FP16 texture: material and 3D objects, the distortion pass, particles,
+  fs_C8/fs_C8T and the UI. About 15-27 extra draws per frame in game. The chain ends at the first color resolve from
+  that EDRAM base (the frontbuffer resolve), notified by draw_state through eden_hdr::g_color_resolve_serial /
+  g_last_color_resolve_base, or at the next frame.
+- The shadow draw is issued just BEFORE the original one, with the guest depth/stencil buffer bound (when the draw
+  uses it) and the same depth/stencil test, but z_write off and every stencil op = keep, so it sees exactly the
+  depth and stencil the original draw sees. Afterwards the render target cache rebinds the guest targets
+  (D3D12RenderTargetCache::EdenRestoreCommandListRenderTargets) and the guest pipeline is bound again.
+- The shadow texture now has the size of the host render target (3840x6144 at 3x for a 1280 pitch; ~189 MB FP16), so
+  it can be bound with the guest depth buffer; the compose pass reads only the merge's scissor region.
+- Draws with memexport are not shadowed. Stats line adds merge shadows, draws over it shadowed / not, chain ends.
+Measured (bot, 300 s each, 22 intervals of game; 0014 -> 0015): pixels with shadow > 1 that fall back to SDR,
+weighted (median per interval): Evolution 22.9 % (18.4) -> 10.2 % (2.6), Matrix 14.4 % (12.8) -> 8.9 % (3.9), Beauty 18.0 % (8.2) -> 4.7 % (1.4); 8-bit == saturate(shadow): 82.0 -> 98.0 %, 83.5 -> 97.8 % (Evolution, Beauty). 60 fps, no crash.
+Vulkan: same idea in VulkanCommandProcessor::IssueDraw (not done here).
+
+diff --git a/src/gpu/xenos/eden_hdr.h b/src/gpu/xenos/eden_hdr.h
+index be723db..8f87bb7 100644
+--- a/src/gpu/xenos/eden_hdr.h
++++ b/src/gpu/xenos/eden_hdr.h
+@@ -4,8 +4,10 @@
+  * Child of Eden lights its scene in a float render target (7e3, resolved to FP16, values up to ~31.9), but the last
+  * full-resolution pass, fs_Merge3Weight (scene x1 + bloom x0.5 + bloom x4), writes an 8-bit RT, which clips to 0..1.
+  * With EDEN_HDR=1 the backend repeats that draw, unchanged, into a host-only FP16 "shadow" texture (the guest keeps
+- * seeing exactly the same EDRAM, resolves and memory), and when presenting composes the shadow over the SDR image
+- * wherever nothing was drawn on top of the merge (UI, overlays), with a soft roll-off to the display peak.
++ * seeing exactly the same EDRAM, resolves and memory), and also every later draw into the same render target up to
++ * its resolve (effects, 3D objects and UI drawn over the merged image), with the same depth / stencil test. When
++ * presenting, it composes the shadow over the SDR image wherever the 8-bit frontbuffer still equals saturate(shadow),
++ * with a soft roll-off to the display peak.
+  * Without EDEN_HDR nothing of this runs: no shadow, no extra pipeline, no change of presenter or swap chain format.
+  *
+  * Variables: EDEN_HDR=1; EDEN_HDR_PAPER_WHITE=<nits> (SDR white, default 140); EDEN_HDR_PEAK=<nits> (default: the
+@@ -13,6 +15,7 @@
+  */
+ #pragma once
+ 
++#include <atomic>
+ #include <cmath>
+ #include <cstdlib>
+ 
+@@ -47,6 +50,10 @@ inline const Settings& Get() {
+ 
+ inline bool Enabled() { return Get().enabled; }
+ 
++/** Set by draw_state on every color resolve: the EDRAM base of its source and a counter (ends the shadow chain). */
++inline std::atomic<u32> g_last_color_resolve_base{0xFFFFFFFFu};
++inline std::atomic<u64> g_color_resolve_serial{0};
++
+ /**
+  * fs_Merge3Weight and its variants in shader.bin (offsets of the source text): @9594144 (seen in game),
+  * _DOF @9618640, _AA @9643520, _AA_Test @9668560. Hashes are XXH3-64 of the microcode, as rexglue computes them.
+diff --git a/src/gpu/xenos/draw_state.cpp b/src/gpu/xenos/draw_state.cpp
+index 3c295b7..b5ea8d6 100644
+--- a/src/gpu/xenos/draw_state.cpp
++++ b/src/gpu/xenos/draw_state.cpp
+@@ -22,6 +22,7 @@
+ #include <rex/xenos/texture.h>
+ #include <rex/xenos/register.h>
+ #include "gpu/xenos/draw_state.h"
++#include "gpu/xenos/eden_hdr.h"
+ #include "gpu/xenos/physical_memory.h"
+ #include <rex/xenos/fetch.h>
+ #include <rex/xenos/format.h>
+@@ -807,6 +808,10 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+                   dest_format_info.name, exp_bias, x1 - x0, y1 - y0,
+                   u32(is_depth ? depth_edram_info.base_tiles : color_edram_info.base_tiles), rb_copy_dest_base);
+     }
++    if (!is_depth) {
++      eden_hdr::g_last_color_resolve_base.store(u32(color_edram_info.base_tiles), std::memory_order_relaxed);
++      eden_hdr::g_color_resolve_serial.fetch_add(1, std::memory_order_relaxed);
++    }
+   }
+ 
+   REXGPU_TRACE(
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index fe58da7..0aa9bf6 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -2238,8 +2238,10 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+               eden_hdr::ComposeConstants eden_constants = {};
+               eden_constants.out_size[0] = guest_output_width;
+               eden_constants.out_size[1] = guest_output_height;
+-              eden_constants.shadow_size[0] = eden_shadow_valid ? eden_hdr_shadow_width_ : 1;
+-              eden_constants.shadow_size[1] = eden_shadow_valid ? eden_hdr_shadow_height_ : 1;
++              eden_constants.shadow_size[0] =
++                  eden_shadow_valid ? std::min(eden_hdr_shadow_valid_width_, eden_hdr_shadow_width_) : 1;
++              eden_constants.shadow_size[1] =
++                  eden_shadow_valid ? std::min(eden_hdr_shadow_valid_height_, eden_hdr_shadow_height_) : 1;
+               eden_constants.paper_scale = eden_settings.paper_white_nits / 80.0f;
+               eden_constants.peak_rel =
+                   std::max(eden_hdr_peak_nits_ / eden_settings.paper_white_nits, 1.0f);
+@@ -2489,27 +2491,59 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     return true;
+   }
+ 
+-  // eden (HDR): the final merge pass is drawn again, unchanged, into a host FP16 texture. Same shaders,
+-  // root signature, bindings, viewport and scissor; only the render target (FP16 instead of the 8-bit EDRAM RT, no
+-  // depth) changes, so the guest sees nothing. Only with EDEN_HDR=1.
++  // eden (HDR): the final merge pass, and every later draw into the same render target up to its
++  // resolve (effects, 3D objects and UI over the merged image), is drawn again, unchanged, into a host FP16 texture of
++  // the same size as that render target. Same shaders, root signature, bindings, viewport, scissor and depth / stencil
++  // buffer and test, but without depth / stencil writes and issued just before the original draw, so it sees the same
++  // depth and stencil; only the color target (FP16 instead of the 8-bit EDRAM RT) changes, so the guest sees nothing.
++  // Only with EDEN_HDR=1.
+   void* eden_shadow_pipeline = nullptr;
+-  if (eden_hdr::Enabled() && pixel_shader && host_render_targets_used &&
+-      eden_hdr::IsFinalMergePixelShader(pixel_shader->GetUcodeDataHash()) &&
+-      (bound_depth_and_color_render_target_bits & 0b10) && EdenHdrInitialize()) {
+-    u32 eden_formats[1 + xenos::kMaxColorRenderTargets] = {};
+-    eden_formats[1] = static_cast<u32>(xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT);
+-    xenos::reg::RB_DEPTHCONTROL eden_depth_control = normalized_depth_control;
+-    eden_depth_control.stencil_enable = 0;
+-    eden_depth_control.z_enable = 0;
+-    eden_depth_control.z_write_enable = 0;
+-    ID3D12RootSignature* eden_root_signature = nullptr;
+-    if (!pipeline_cache_->ConfigurePipeline(
+-            vertex_shader_translation, pixel_shader_translation, primitive_processing_result,
+-            eden_depth_control, normalized_color_mask & 0xF, 0b10, eden_formats, &eden_shadow_pipeline,
+-            &eden_root_signature) ||
+-        eden_root_signature != root_signature ||
+-        pipeline_cache_->GetD3D12PipelineByHandle(eden_shadow_pipeline) == nullptr) {
+-      eden_shadow_pipeline = nullptr;
++  ID3D12Resource* eden_shadow_like = nullptr;
++  D3D12_CPU_DESCRIPTOR_HANDLE eden_shadow_dsv = {};
++  bool eden_shadow_is_merge = false;
++  if (eden_hdr::Enabled() && pixel_shader && host_render_targets_used) {
++    u32 eden_color0_key = 0, eden_color0_base_tiles = 0;
++    if (render_target_cache_->EdenGetLastUpdateTargets(bound_depth_and_color_render_target_bits,
++                                                       &eden_color0_key, &eden_color0_base_tiles,
++                                                       &eden_shadow_like, &eden_shadow_dsv)) {
++      eden_shadow_is_merge = eden_hdr::IsFinalMergePixelShader(pixel_shader->GetUcodeDataHash());
++      const bool eden_overlay = !eden_shadow_is_merge && eden_hdr_track_frame_ == frame_current_ &&
++                                eden_color0_key == eden_hdr_track_key_;
++      if (eden_shadow_is_merge) {
++        eden_hdr_track_key_ = eden_color0_key;
++        eden_hdr_track_base_tiles_ = eden_color0_base_tiles;
++        eden_hdr_track_frame_ = frame_current_;
++      }
++      if ((eden_shadow_is_merge || eden_overlay) && !memexport_used && EdenHdrInitialize()) {
++        const bool eden_depth = eden_shadow_dsv.ptr != 0;
++        u32 eden_formats[1 + xenos::kMaxColorRenderTargets] = {};
++        eden_formats[0] = eden_depth ? bound_depth_and_color_render_target_formats[0] : 0;
++        eden_formats[1] = static_cast<u32>(xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT);
++        xenos::reg::RB_DEPTHCONTROL eden_depth_control = normalized_depth_control;
++        eden_depth_control.z_write_enable = 0;
++        eden_depth_control.stencilfail = xenos::StencilOp::kKeep;
++        eden_depth_control.stencilzpass = xenos::StencilOp::kKeep;
++        eden_depth_control.stencilzfail = xenos::StencilOp::kKeep;
++        eden_depth_control.stencilfail_bf = xenos::StencilOp::kKeep;
++        eden_depth_control.stencilzpass_bf = xenos::StencilOp::kKeep;
++        eden_depth_control.stencilzfail_bf = xenos::StencilOp::kKeep;
++        if (!eden_depth) {
++          eden_depth_control.stencil_enable = 0;
++          eden_depth_control.z_enable = 0;
++        }
++        ID3D12RootSignature* eden_root_signature = nullptr;
++        if (!pipeline_cache_->ConfigurePipeline(
++                vertex_shader_translation, pixel_shader_translation, primitive_processing_result,
++                eden_depth_control, normalized_color_mask & 0xF, eden_depth ? 0b11u : 0b10u, eden_formats,
++                &eden_shadow_pipeline, &eden_root_signature) ||
++            eden_root_signature != root_signature ||
++            pipeline_cache_->GetD3D12PipelineByHandle(eden_shadow_pipeline) == nullptr) {
++          eden_shadow_pipeline = nullptr;
++        }
++      }
++      if (eden_overlay && !eden_shadow_pipeline) {
++        ++eden_hdr_overlay_skipped_;
++      }
+     }
+   }
+ 
+@@ -2705,14 +2739,19 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   SetPrimitiveTopology(primitive_topology);
+   // Must not call anything that may change the primitive topology from now on.
+ 
+-  // eden (HDR): repeats the draw just issued into the FP16 shadow (see eden_shadow_pipeline above).
++  // eden (HDR): issues the draw about to be issued into the FP16 shadow first (see eden_shadow_pipeline above), then
++  // rebinds the guest render targets and pipeline for the original draw.
+   auto eden_hdr_shadow_draw = [&](bool indexed) {
+     if (!eden_shadow_pipeline) {
+       return;
+     }
+-    u32 eden_width = scissor.offset[0] + scissor.extent[0];
+-    u32 eden_height = scissor.offset[1] + scissor.extent[1];
+-    if (!eden_width || !eden_height || !EdenHdrEnsureShadow(eden_width, eden_height)) {
++    // Overlays need a shadow that the merge of this frame wrote.
++    if (!eden_shadow_is_merge && eden_hdr_shadow_frame_ != frame_current_) {
++      ++eden_hdr_overlay_skipped_;
++      return;
++    }
++    const D3D12_RESOURCE_DESC eden_like_desc = eden_shadow_like->GetDesc();
++    if (!EdenHdrEnsureShadow(static_cast<u32>(eden_like_desc.Width), eden_like_desc.Height)) {
+       return;
+     }
+     if (eden_hdr_shadow_state_ != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+@@ -2721,27 +2760,37 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+       SubmitBarriers();
+     }
+     D3D12_CPU_DESCRIPTOR_HANDLE eden_rtv = eden_hdr_shadow_rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+-    deferred_command_list_.D3DOMSetRenderTargets(1, &eden_rtv, FALSE, nullptr);
+-    render_target_cache_->InvalidateCommandListRenderTargets();
++    deferred_command_list_.D3DOMSetRenderTargets(1, &eden_rtv, FALSE,
++                                                 eden_shadow_dsv.ptr ? &eden_shadow_dsv : nullptr);
+     deferred_command_list_.SetPipelineStateHandle(eden_shadow_pipeline);
+-    current_guest_pipeline_ = eden_shadow_pipeline;
+-    current_external_pipeline_ = nullptr;
+     if (indexed) {
+       deferred_command_list_.D3DDrawIndexedInstanced(primitive_processing_result.host_draw_vertex_count, 1, 0,
+                                                      0, 0);
+     } else {
+       deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
+     }
+-    if (eden_hdr_shadow_frame_ != frame_current_) {
+-      // The first merge of the frame clears what an earlier frame left (the merge covers the screen).
++    render_target_cache_->EdenRestoreCommandListRenderTargets();
++    deferred_command_list_.SetPipelineStateHandle(pipeline_handle);
++    current_guest_pipeline_ = pipeline_handle;
++    current_external_pipeline_ = nullptr;
++    SubmitBarriers();
++    if (eden_shadow_is_merge) {
++      // The merge covers the screen, so it replaces whatever an earlier frame left in the shadow.
+       eden_hdr_shadow_frame_ = frame_current_;
++      eden_hdr_shadow_valid_width_ = scissor.offset[0] + scissor.extent[0];
++      eden_hdr_shadow_valid_height_ = scissor.offset[1] + scissor.extent[1];
++      ++eden_hdr_shadow_draws_;
++    } else {
++      ++eden_hdr_overlay_draws_;
+     }
+-    ++eden_hdr_shadow_draws_;
+-    static bool eden_logged = false;
++    static bool eden_logged_merge = false, eden_logged_overlay = false;
++    bool& eden_logged = eden_shadow_is_merge ? eden_logged_merge : eden_logged_overlay;
+     if (!eden_logged) {
+       eden_logged = true;
+-      REXGPU_INFO("eden hdr: shadow of the final merge (ps {:016X}) into FP16 {}x{}",
+-                  pixel_shader->GetUcodeDataHash(), eden_width, eden_height);
++      REXGPU_INFO("eden hdr: first shadow {} (ps {:016X}) into FP16 {}x{}{}",
++                  eden_shadow_is_merge ? "of the final merge" : "of a draw over it",
++                  pixel_shader->GetUcodeDataHash(), eden_like_desc.Width, eden_like_desc.Height,
++                  eden_shadow_dsv.ptr ? ", with the depth buffer" : "");
+     }
+   };
+ 
+@@ -2755,9 +2804,9 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     SubmitBarriers();
+     REX_PERF_INC("draw_calls");
+     REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
++    eden_hdr_shadow_draw(false);
+     deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1,
+                                             0, 0);
+-    eden_hdr_shadow_draw(false);
+   } else {
+     D3D12_INDEX_BUFFER_VIEW index_buffer_view;
+     index_buffer_view.SizeInBytes = primitive_processing_result.host_draw_vertex_count;
+@@ -2813,9 +2862,9 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     SubmitBarriers();
+     REX_PERF_INC("draw_calls");
+     REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
++    eden_hdr_shadow_draw(true);
+     deferred_command_list_.D3DDrawIndexedInstanced(
+         primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
+-    eden_hdr_shadow_draw(true);
+     if (scratch_index_buffer != nullptr) {
+       ReleaseScratchGPUBuffer(scratch_index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+     }
+@@ -3047,6 +3096,19 @@ bool D3D12CommandProcessor::IssueCopy() {
+ #if REXGPU_FINE_GRAINED_DRAW_SCOPES
+   REX_PROFILE_SCOPE("gpu");
+ #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
++  // eden (HDR): a color resolve from the render target of the final merge ends the shadow chain of the frame.
++  struct EdenChainEnd {
++    D3D12CommandProcessor& cp;
++    u64 serial;
++    ~EdenChainEnd() {
++      if (cp.eden_hdr_track_frame_ != UINT64_MAX &&
++          eden_hdr::g_color_resolve_serial.load(std::memory_order_relaxed) != serial &&
++          eden_hdr::g_last_color_resolve_base.load(std::memory_order_relaxed) == cp.eden_hdr_track_base_tiles_) {
++        cp.eden_hdr_track_frame_ = UINT64_MAX;
++        ++cp.eden_hdr_chain_resolves_;
++      }
++    }
++  } eden_chain_end{*this, eden_hdr::g_color_resolve_serial.load(std::memory_order_relaxed)};
+   if (!BeginSubmission(true)) {
+     return false;
+   }
+@@ -5240,16 +5302,18 @@ void D3D12CommandProcessor::EdenHdrReadStats() {
+     REXGPU_INFO(
+         "eden hdr stats f{}: {} frames, {} with shadow; shadow >1 in {:.2f}% of pixels, {:.1f}% of those to SDR; "
+         "output above paper white {:.2f}%; max {:.0f} nits (SDR alone {:.0f}); 8-bit == saturate(shadow) in "
+-        "{:.1f}% (r/b swapped {:.1f}%); {} shadow draws",
++        "{:.1f}% (r/b swapped {:.1f}%); {} merge shadows, {} draws over it shadowed, {} not, {} chain ends",
+         frame_current_, eden_hdr_acc_frames_, eden_hdr_acc_shadow_frames_, 100.0 * over / pixels,
+         over ? 100.0 * eden_hdr_acc_[eden_hdr::kStatOver1ToSDR] / over : 0.0,
+         100.0 * eden_hdr_acc_[eden_hdr::kStatOutAbovePaper] / pixels, eden_hdr_acc_max_nits_,
+         eden_hdr_acc_max_nits_sdr_, 100.0 * eden_hdr_acc_[eden_hdr::kStatMatch] / pixels,
+-        100.0 * eden_hdr_acc_[eden_hdr::kStatMatchSwappedRB] / pixels, eden_hdr_shadow_draws_);
++        100.0 * eden_hdr_acc_[eden_hdr::kStatMatchSwappedRB] / pixels, eden_hdr_shadow_draws_,
++        eden_hdr_overlay_draws_, eden_hdr_overlay_skipped_, eden_hdr_chain_resolves_);
+     eden_hdr_acc_frames_ = eden_hdr_acc_shadow_frames_ = 0;
+     std::fill(std::begin(eden_hdr_acc_), std::end(eden_hdr_acc_), u64(0));
+     eden_hdr_acc_max_nits_ = eden_hdr_acc_max_nits_sdr_ = 0.0f;
+     eden_hdr_shadow_draws_ = 0;
++    eden_hdr_overlay_draws_ = eden_hdr_overlay_skipped_ = eden_hdr_chain_resolves_ = 0;
+   }
+ }
+ 
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index 86f8acf..c431ef0 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -741,6 +741,16 @@ class D3D12CommandProcessor : public CommandProcessor {
+   u32 eden_hdr_shadow_height_ = 0;
+   u64 eden_hdr_shadow_frame_ = UINT64_MAX;
+   u64 eden_hdr_shadow_draws_ = 0;
++  // The render target of the last final merge (RenderTargetKey) and its frame: later draws into it are shadowed too,
++  // until a color resolve from its EDRAM base. Valid region of the shadow: the scissor of the merge.
++  u32 eden_hdr_track_key_ = 0;
++  u32 eden_hdr_track_base_tiles_ = 0;
++  u64 eden_hdr_track_frame_ = UINT64_MAX;
++  u32 eden_hdr_shadow_valid_width_ = 0;
++  u32 eden_hdr_shadow_valid_height_ = 0;
++  u64 eden_hdr_overlay_draws_ = 0;
++  u64 eden_hdr_overlay_skipped_ = 0;
++  u64 eden_hdr_chain_resolves_ = 0;
+   Microsoft::WRL::ComPtr<ID3D12RootSignature> eden_hdr_compose_root_signature_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> eden_hdr_compose_pipeline_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> eden_hdr_stats_buffer_;
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index 7f114ad..ffc1d3b 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -4135,6 +4135,37 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+   }
+ }
+ 
++bool D3D12RenderTargetCache::EdenGetLastUpdateTargets(u32 bound_bits, u32* color0_key_out,
++                                                      u32* color0_base_tiles_out,
++                                                      ID3D12Resource** color0_resource_out,
++                                                      D3D12_CPU_DESCRIPTOR_HANDLE* dsv_out) const {
++  if (GetPath() != Path::kHostRenderTargets || !(bound_bits & 0b10)) {
++    return false;
++  }
++  RenderTarget* const* render_targets = GetLastUpdateAccumulatedRenderTargets();
++  const RenderTarget* color0 = render_targets[1];
++  if (!color0 || color0->GetKey().msaa_samples != xenos::MSAASamples::k1X) {
++    return false;
++  }
++  *color0_key_out = color0->GetKey().key;
++  *color0_base_tiles_out = color0->GetKey().base_tiles;
++  *color0_resource_out = static_cast<const D3D12RenderTarget*>(color0)->GetResource();
++  dsv_out->ptr = 0;
++  if ((bound_bits & 0b1) && render_targets[0]) {
++    *dsv_out = static_cast<const D3D12RenderTarget*>(render_targets[0])->GetDescriptorDraw().GetHandle();
++  }
++  return true;
++}
++
++void D3D12RenderTargetCache::EdenRestoreCommandListRenderTargets() {
++  RenderTarget* render_targets[1 + xenos::kMaxColorRenderTargets];
++  for (u32 i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
++    render_targets[i] = const_cast<RenderTarget*>(current_command_list_render_targets_[i]);
++  }
++  are_current_command_list_render_targets_valid_ = false;
++  SetCommandListRenderTargets(render_targets);
++}
++
+ void D3D12RenderTargetCache::SetCommandListRenderTargets(
+     RenderTarget* const* depth_and_color_render_targets) {
+   REX_ASSERT(GetPath() == Path::kHostRenderTargets);
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.h b/src/gpu/xenos/d3d12/render_target_cache.h
+index f4f0bc7..8b95394 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.h
++++ b/src/gpu/xenos/d3d12/render_target_cache.h
+@@ -67,6 +67,14 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+     are_current_command_list_render_targets_valid_ = false;
+   }
+ 
++  // eden (HDR): the first color render target and the depth buffer that the last Update bound for a draw
++  // (bound_bits as from GetLastUpdateBoundRenderTargets), single-sampled only; and rebinding them after the HDR shadow
++  // draw, which binds its own color target.
++  bool EdenGetLastUpdateTargets(u32 bound_bits, u32* color0_key_out, u32* color0_base_tiles_out,
++                                ID3D12Resource** color0_resource_out,
++                                D3D12_CPU_DESCRIPTOR_HANDLE* dsv_out) const;
++  void EdenRestoreCommandListRenderTargets();
++
+   bool IsMSAA2xSupported() const { return msaa_2x_supported_; }
+ 
+   void WriteEDRAMRawSRVDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle);

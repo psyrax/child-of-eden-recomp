@@ -1,0 +1,104 @@
+eden: D3D12 memexport fast readback: lazy (never stall) and changed_only (write back only what the GPU changed)
+
+Port of the Vulkan changes of patches 0006 (readback_memexport_lazy) and 0007 (readback_memexport_changed_only) to
+the D3D12 backend, reusing the same common settings in xenos_settings.h:
+- lazy: when the previous copy is not ready, do not fall back to the synchronous path (that stall is what dropped
+  frames in Passion before the crash); keep the data in guest memory and pick the copy up on a later draw.
+- changed_only: each readback slot keeps a snapshot of the exported ranges taken when the copy was issued; on
+  delivery only the 32-bit words that differ from that slot's snapshot are written to guest memory, so CPU-owned
+  fields in the ranges are not reverted to old values.
+Touches only src/gpu/xenos/d3d12/. Apply after 0007 (needs its setting) and 0010.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 1cef825..bd51265 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -2768,6 +2768,28 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
+   readback.submission_written[write_index] = submission_current_;
+   readback.written_size[write_index] = total_size;
+ 
++  // eden (port of the Vulkan changes in patches 0006 and 0007): remember what the ranges held before this export,
++  // so that when the copy comes back (one export later, or more with the lazy readback) only the words the GPU
++  // changed are written to guest memory. The ranges also hold CPU-owned fields, and copying the whole range back
++  // reverted them to old values: Passion and others crashed within minutes with the fast path.
++  const bool changed_only = GetXenosSettings().readback_memexport_changed_only.Get();
++  std::vector<u8>& issue_snapshot = readback.snapshots[write_index];
++  if (changed_only) {
++    issue_snapshot.resize(total_size);
++    u32 snapshot_offset = 0;
++    for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
++      if (const u8* guest = GetPhysicalForWrite(physical_memory_, memexport_range.base_address_dwords << 2,
++                                                memexport_range.size_bytes)) {
++        std::memcpy(issue_snapshot.data() + snapshot_offset, guest, memexport_range.size_bytes);
++      } else {
++        std::memset(issue_snapshot.data() + snapshot_offset, 0, memexport_range.size_bytes);
++      }
++      snapshot_offset += memexport_range.size_bytes;
++    }
++  } else {
++    issue_snapshot.clear();
++  }
++
+   CheckSubmissionFence(0);
+   bool previous_slot_ready = readback.buffers[read_index] && readback.mapped_data[read_index] &&
+                              total_size <= readback.sizes[read_index] &&
+@@ -2775,19 +2797,44 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
+                              readback.submission_written[read_index] &&
+                              readback.submission_written[read_index] <= submission_completed_;
+   if (!previous_slot_ready) {
++    if (GetXenosSettings().readback_memexport_lazy.Get()) {
++      // eden: never stall on the GPU (same as the Vulkan lazy readback, patch 0006). The other slot either was
++      // never written (first use: start alternating) or its copy is still in flight: leave it alone so it can be
++      // read by a later draw, and keep refreshing this slot. Guest memory keeps the previous data meanwhile.
++      if (!readback.submission_written[read_index]) {
++        readback.current_index = read_index;
++      }
++      return true;
++    }
+     IssueDrawMemexportReadbackFullPath(total_size);
+     readback.current_index = read_index;
+     return true;
+   }
+ 
+   const u8* readback_bytes = static_cast<const u8*>(readback.mapped_data[read_index]);
++  const std::vector<u8>& delivered_snapshot = readback.snapshots[read_index];
++  const u8* snapshot_bytes =
++      (changed_only && delivered_snapshot.size() >= total_size) ? delivered_snapshot.data() : nullptr;
+   for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
+     if (u8* memexport_destination =
+             GetPhysicalForWrite(physical_memory_, memexport_range.base_address_dwords << 2,
+                                 memexport_range.size_bytes)) {
+-      std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
++      if (snapshot_bytes) {
++        // Exports are made of 32-bit words: write back only the ones the GPU changed.
++        const u32 words = memexport_range.size_bytes >> 2;
++        for (u32 i = 0; i < words; ++i) {
++          if (std::memcmp(readback_bytes + (i << 2), snapshot_bytes + (i << 2), 4) != 0) {
++            std::memcpy(memexport_destination + (i << 2), readback_bytes + (i << 2), 4);
++          }
++        }
++      } else {
++        std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
++      }
+     }
+     readback_bytes += memexport_range.size_bytes;
++    if (snapshot_bytes) {
++      snapshot_bytes += memexport_range.size_bytes;
++    }
+   }
+   readback.current_index = read_index;
+   return true;
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index e979b9d..cdf469c 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -395,6 +395,9 @@ class D3D12CommandProcessor : public CommandProcessor {
+     void* mapped_data[2] = {nullptr, nullptr};
+     u64 submission_written[2] = {0, 0};
+     u32 written_size[2] = {0, 0};
++    // eden: guest memory of the exported ranges when each slot was issued (memexport fast path with
++    // gpu.xenos.readback_memexport_changed_only; the other readback users leave it empty).
++    std::vector<u8> snapshots[2];
+     u32 current_index = 0;
+     u64 last_used_frame = 0;
+   };

@@ -1,0 +1,1736 @@
+eden: HDR prototype, D3D12 backend: shadow draw of the final merge, compose, scRGB swap chain
+
+Only with EDEN_HDR=1; without it nothing of this runs (no shadow texture, no extra pipeline, presenter and swap chain
+formats unchanged).
+- Shadow: when the pixel shader is fs_Merge3Weight (eden_hdr::IsFinalMergePixelShader) and host render targets are
+  used, the same draw is issued again right after the original one, with a pipeline variant whose only differences
+  are RT0 = k_16_16_16_16_FLOAT and no depth, into a host-only R16G16B16A16_FLOAT texture (size of the scissor,
+  i.e. scaled). Same shaders, root signature, bindings, viewport and scissor. EDRAM, resolves and guest memory are
+  untouched. The render target cache is told to rebind its RTs on the next draw.
+- Compose (IssueSwap): the gamma ramp is applied into the FXAA source texture (UNORM16; FXAA is turned off with a
+  warning), then shaders/eden_hdr_compose.cs.hlsl writes the FP16 guest output in scRGB: the SDR image at paper white,
+  plus, where the 8-bit frontbuffer still equals saturate(shadow) (nothing drawn on top; smooth between 2.5/255 and
+  8/255 of difference), the energy of the shadow above 1.0 with a soft roll-off to the peak. Gamma 2.2.
+- Per-frame statistics of the compose pass (atomic counters, read back kQueueFrames later, no stall) logged every
+  EDEN_HDR_LOG_EVERY frames (600): "eden hdr stats".
+- Presenter: GetGuestOutputFormat()/GetSwapChainFormat() replace the constants (FP16 with EDEN_HDR), and the swap chain
+  gets DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 (also after ResizeBuffers). The peak defaults to the MaxLuminance of
+  the display with HDR on (IDXGIOutput6).
+Vulkan (not done here): VulkanPresenter::kGuestOutputFormat and the swap chain format/color space
+(VK_EXT_swapchain_colorspace, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT with R16G16B16A16_SFLOAT), the shadow draw in
+VulkanCommandProcessor::IssueDraw (pipeline variant with the FP16 RT, own framebuffer/render pass), the compose pass
+as a SPIR-V compute shader, and the peak from VK_EXT_hdr_metadata or EDEN_HDR_PEAK.
+Apply after 0013.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index ed8627f..fe58da7 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -39,6 +39,8 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/memory/endian.h>
+ #include "gpu/xenos/host/d3d12/d3d12_presenter.h"
++#include "gpu/xenos/eden_hdr.h"
++#include <dxgi1_6.h>
+ #include "gpu/xenos/host/d3d12/d3d12_objects.h"
+ #include "gpu/xenos/host/renderdoc_api.h"
+ 
+@@ -69,6 +71,7 @@ namespace shaders {
+ #include "../shaders/bytecode/d3d12_5_1/fxaa_cs.h"
+ #include "../shaders/bytecode/d3d12_5_1/fxaa_extreme_cs.h"
+ #include "../shaders/bytecode/d3d12_5_1/resolve_downscale_cs.h"
++#include "../shaders/bytecode/d3d12_5_1/eden_hdr_compose_cs.h"
+ }  // namespace shaders
+ 
+ D3D12CommandProcessor::D3D12CommandProcessor(D3D12XenosGraphicsDriver* graphics_system,
+@@ -1984,7 +1987,18 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+         ID3D12Device* device = provider.GetDevice();
+ 
+         SwapPostEffect swap_post_effect = GetActualSwapPostEffect();
+-        bool use_fxaa = swap_post_effect == SwapPostEffect::kFXAA ||
++        // eden (HDR): the compose pass takes the place of FXAA, which is turned off; the gamma ramp is applied into
++        // the FXAA source texture (UNORM16), and the compose pass writes the FP16 guest output.
++        const bool eden_compose = eden_hdr::Enabled() && EdenHdrInitialize();
++        if (eden_compose && swap_post_effect != SwapPostEffect::kNone) {
++          static bool eden_fxaa_logged = false;
++          if (!eden_fxaa_logged) {
++            eden_fxaa_logged = true;
++            REXGPU_WARN("eden hdr: EDEN_HDR turns off the swap post effect (FXAA)");
++          }
++          swap_post_effect = SwapPostEffect::kNone;
++        }
++        bool use_fxaa = eden_compose || swap_post_effect == SwapPostEffect::kFXAA ||
+                         swap_post_effect == SwapPostEffect::kFXAAExtreme;
+         if (use_fxaa) {
+           if (fxaa_source_texture_) {
+@@ -2105,7 +2119,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+         // apply_gamma_dest must return to apply_gamma_dest_initial_state on every failure path.
+         D3D12_UNORDERED_ACCESS_VIEW_DESC apply_gamma_dest_uav_desc;
+         apply_gamma_dest_uav_desc.Format =
+-            use_fxaa ? kFXAASourceTextureFormat : gpu::d3d12::D3D12Presenter::kGuestOutputFormat;
++            use_fxaa ? kFXAASourceTextureFormat : gpu::d3d12::D3D12Presenter::GetGuestOutputFormat();
+         apply_gamma_dest_uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+         apply_gamma_dest_uav_desc.Texture2D.MipSlice = 0;
+         apply_gamma_dest_uav_desc.Texture2D.PlaneSlice = 0;
+@@ -2164,6 +2178,100 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+             PushTransitionBarrier(guest_output_resource, D3D12_RESOURCE_STATE_COPY_DEST,
+                                   gpu::d3d12::D3D12Presenter::kGuestOutputInternalState);
+             return false;
++          } else if (eden_compose) {
++            // eden (HDR): compose the shadow of the final merge over the SDR image, into scRGB.
++            REX_ASSERT(apply_gamma_dest_initial_state ==
++                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++            EdenHdrReadStats();
++            gpu::d3d12::objects::DescriptorCPUGPUHandlePair eden_descriptors[5];
++            bool eden_have_descriptors = RequestOneUseSingleViewDescriptors(5, eden_descriptors);
++            PushTransitionBarrier(apply_gamma_dest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                                  apply_gamma_dest_initial_state);
++            PushTransitionBarrier(guest_output_resource,
++                                  gpu::d3d12::D3D12Presenter::kGuestOutputInternalState,
++                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            const bool eden_shadow_valid =
++                eden_hdr_shadow_ && eden_hdr_shadow_frame_ == frame_current_;
++            if (eden_shadow_valid &&
++                eden_hdr_shadow_state_ != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
++              PushTransitionBarrier(eden_hdr_shadow_.Get(), eden_hdr_shadow_state_,
++                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++              eden_hdr_shadow_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++            }
++            // Statistics: zeroed before the pass, copied to the readback slot of this frame after it.
++            const u32 eden_slot = static_cast<u32>(frame_current_ % kQueueFrames);
++            PushTransitionBarrier(eden_hdr_stats_buffer_.Get(), eden_hdr_stats_state_,
++                                  D3D12_RESOURCE_STATE_COPY_DEST);
++            eden_hdr_stats_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
++            SubmitBarriers();
++            deferred_command_list_.D3DCopyBufferRegion(eden_hdr_stats_buffer_.Get(), 0,
++                                                       eden_hdr_stats_zero_.Get(), 0, 256);
++            PushTransitionBarrier(eden_hdr_stats_buffer_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
++                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            eden_hdr_stats_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++            if (eden_have_descriptors) {
++              device->CreateShaderResourceView(swap_texture_resource, &swap_texture_srv_desc,
++                                               eden_descriptors[0].first);
++              D3D12_SHADER_RESOURCE_VIEW_DESC eden_srv_desc = {};
++              eden_srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++              eden_srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++              eden_srv_desc.Texture2D.MipLevels = 1;
++              if (eden_shadow_valid) {
++                eden_srv_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
++                device->CreateShaderResourceView(eden_hdr_shadow_.Get(), &eden_srv_desc,
++                                                 eden_descriptors[1].first);
++              } else {
++                device->CreateShaderResourceView(swap_texture_resource, &swap_texture_srv_desc,
++                                                 eden_descriptors[1].first);
++              }
++              eden_srv_desc.Format = kFXAASourceTextureFormat;
++              device->CreateShaderResourceView(fxaa_source_texture_.Get(), &eden_srv_desc,
++                                               eden_descriptors[2].first);
++              D3D12_UNORDERED_ACCESS_VIEW_DESC eden_uav_desc = {};
++              eden_uav_desc.Format = gpu::d3d12::D3D12Presenter::GetGuestOutputFormat();
++              eden_uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++              device->CreateUnorderedAccessView(guest_output_resource, nullptr, &eden_uav_desc,
++                                                eden_descriptors[3].first);
++              gpu::d3d12::objects::CreateBufferRawUAV(device, eden_descriptors[4].first,
++                                                      eden_hdr_stats_buffer_.Get(), 256, 0);
++              const eden_hdr::Settings& eden_settings = eden_hdr::Get();
++              eden_hdr::ComposeConstants eden_constants = {};
++              eden_constants.out_size[0] = guest_output_width;
++              eden_constants.out_size[1] = guest_output_height;
++              eden_constants.shadow_size[0] = eden_shadow_valid ? eden_hdr_shadow_width_ : 1;
++              eden_constants.shadow_size[1] = eden_shadow_valid ? eden_hdr_shadow_height_ : 1;
++              eden_constants.paper_scale = eden_settings.paper_white_nits / 80.0f;
++              eden_constants.peak_rel =
++                  std::max(eden_hdr_peak_nits_ / eden_settings.paper_white_nits, 1.0f);
++              eden_constants.gamma = 2.2f;
++              eden_constants.flags = (eden_shadow_valid ? eden_hdr::kFlagShadowValid : 0u) |
++                                     (eden_settings.swap_rb ? eden_hdr::kFlagSwapRB : 0u);
++              eden_constants.blend_lo = 2.5f / 255.0f;
++              eden_constants.blend_hi = 8.0f / 255.0f;
++              deferred_command_list_.D3DSetComputeRootSignature(
++                  eden_hdr_compose_root_signature_.Get());
++              deferred_command_list_.D3DSetComputeRoot32BitConstants(
++                  static_cast<UINT>(EdenHdrComposeRootParameter::kConstants),
++                  sizeof(eden_constants) / sizeof(u32), &eden_constants, 0);
++              for (u32 i = 0; i < 5; ++i) {
++                deferred_command_list_.D3DSetComputeRootDescriptorTable(
++                    static_cast<UINT>(EdenHdrComposeRootParameter::kFinal) + i,
++                    eden_descriptors[i].second);
++              }
++              SetExternalPipeline(eden_hdr_compose_pipeline_.Get());
++              SubmitBarriers();
++              deferred_command_list_.D3DDispatch(group_count_x, group_count_y, 1);
++            }
++            PushTransitionBarrier(eden_hdr_stats_buffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
++            eden_hdr_stats_state_ = D3D12_RESOURCE_STATE_COPY_SOURCE;
++            SubmitBarriers();
++            deferred_command_list_.D3DCopyBufferRegion(eden_hdr_stats_readback_.Get(), eden_slot * 256,
++                                                       eden_hdr_stats_buffer_.Get(), 0, 256);
++            eden_hdr_stats_slot_frame_[eden_slot] = eden_have_descriptors ? frame_current_ : UINT64_MAX;
++            eden_hdr_stats_slot_shadow_[eden_slot] = eden_shadow_valid;
++            PushTransitionBarrier(guest_output_resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                                  gpu::d3d12::D3D12Presenter::kGuestOutputInternalState);
+           } else {
+             REX_ASSERT(apply_gamma_dest_initial_state ==
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+@@ -2183,7 +2291,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+                 static_cast<UINT>(FXAARootParameter::kConstants),
+                 sizeof(fxaa_constants) / sizeof(u32), &fxaa_constants, 0);
+             D3D12_UNORDERED_ACCESS_VIEW_DESC fxaa_dest_uav_desc;
+-            fxaa_dest_uav_desc.Format = gpu::d3d12::D3D12Presenter::kGuestOutputFormat;
++            fxaa_dest_uav_desc.Format = gpu::d3d12::D3D12Presenter::GetGuestOutputFormat();
+             fxaa_dest_uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+             fxaa_dest_uav_desc.Texture2D.MipSlice = 0;
+             fxaa_dest_uav_desc.Texture2D.PlaneSlice = 0;
+@@ -2381,6 +2489,30 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     return true;
+   }
+ 
++  // eden (HDR): the final merge pass is drawn again, unchanged, into a host FP16 texture. Same shaders,
++  // root signature, bindings, viewport and scissor; only the render target (FP16 instead of the 8-bit EDRAM RT, no
++  // depth) changes, so the guest sees nothing. Only with EDEN_HDR=1.
++  void* eden_shadow_pipeline = nullptr;
++  if (eden_hdr::Enabled() && pixel_shader && host_render_targets_used &&
++      eden_hdr::IsFinalMergePixelShader(pixel_shader->GetUcodeDataHash()) &&
++      (bound_depth_and_color_render_target_bits & 0b10) && EdenHdrInitialize()) {
++    u32 eden_formats[1 + xenos::kMaxColorRenderTargets] = {};
++    eden_formats[1] = static_cast<u32>(xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT);
++    xenos::reg::RB_DEPTHCONTROL eden_depth_control = normalized_depth_control;
++    eden_depth_control.stencil_enable = 0;
++    eden_depth_control.z_enable = 0;
++    eden_depth_control.z_write_enable = 0;
++    ID3D12RootSignature* eden_root_signature = nullptr;
++    if (!pipeline_cache_->ConfigurePipeline(
++            vertex_shader_translation, pixel_shader_translation, primitive_processing_result,
++            eden_depth_control, normalized_color_mask & 0xF, 0b10, eden_formats, &eden_shadow_pipeline,
++            &eden_root_signature) ||
++        eden_root_signature != root_signature ||
++        pipeline_cache_->GetD3D12PipelineByHandle(eden_shadow_pipeline) == nullptr) {
++      eden_shadow_pipeline = nullptr;
++    }
++  }
++
+   // Updating textures may bind pipelines.
+   u32 used_texture_mask =
+       vertex_shader->GetUsedTextureMaskAfterTranslation() |
+@@ -2573,6 +2705,46 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   SetPrimitiveTopology(primitive_topology);
+   // Must not call anything that may change the primitive topology from now on.
+ 
++  // eden (HDR): repeats the draw just issued into the FP16 shadow (see eden_shadow_pipeline above).
++  auto eden_hdr_shadow_draw = [&](bool indexed) {
++    if (!eden_shadow_pipeline) {
++      return;
++    }
++    u32 eden_width = scissor.offset[0] + scissor.extent[0];
++    u32 eden_height = scissor.offset[1] + scissor.extent[1];
++    if (!eden_width || !eden_height || !EdenHdrEnsureShadow(eden_width, eden_height)) {
++      return;
++    }
++    if (eden_hdr_shadow_state_ != D3D12_RESOURCE_STATE_RENDER_TARGET) {
++      PushTransitionBarrier(eden_hdr_shadow_.Get(), eden_hdr_shadow_state_, D3D12_RESOURCE_STATE_RENDER_TARGET);
++      eden_hdr_shadow_state_ = D3D12_RESOURCE_STATE_RENDER_TARGET;
++      SubmitBarriers();
++    }
++    D3D12_CPU_DESCRIPTOR_HANDLE eden_rtv = eden_hdr_shadow_rtv_heap_->GetCPUDescriptorHandleForHeapStart();
++    deferred_command_list_.D3DOMSetRenderTargets(1, &eden_rtv, FALSE, nullptr);
++    render_target_cache_->InvalidateCommandListRenderTargets();
++    deferred_command_list_.SetPipelineStateHandle(eden_shadow_pipeline);
++    current_guest_pipeline_ = eden_shadow_pipeline;
++    current_external_pipeline_ = nullptr;
++    if (indexed) {
++      deferred_command_list_.D3DDrawIndexedInstanced(primitive_processing_result.host_draw_vertex_count, 1, 0,
++                                                     0, 0);
++    } else {
++      deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
++    }
++    if (eden_hdr_shadow_frame_ != frame_current_) {
++      // The first merge of the frame clears what an earlier frame left (the merge covers the screen).
++      eden_hdr_shadow_frame_ = frame_current_;
++    }
++    ++eden_hdr_shadow_draws_;
++    static bool eden_logged = false;
++    if (!eden_logged) {
++      eden_logged = true;
++      REXGPU_INFO("eden hdr: shadow of the final merge (ps {:016X}) into FP16 {}x{}",
++                  pixel_shader->GetUcodeDataHash(), eden_width, eden_height);
++    }
++  };
++
+   if (primitive_processing_result.index_buffer_type ==
+       PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
+     if (memexport_used) {
+@@ -2585,6 +2757,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
+     deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1,
+                                             0, 0);
++    eden_hdr_shadow_draw(false);
+   } else {
+     D3D12_INDEX_BUFFER_VIEW index_buffer_view;
+     index_buffer_view.SizeInBytes = primitive_processing_result.host_draw_vertex_count;
+@@ -2642,6 +2815,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
+     deferred_command_list_.D3DDrawIndexedInstanced(
+         primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
++    eden_hdr_shadow_draw(true);
+     if (scratch_index_buffer != nullptr) {
+       ReleaseScratchGPUBuffer(scratch_index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+     }
+@@ -4874,4 +5048,209 @@ void D3D12CommandProcessor::WriteGammaRampSRV(bool is_pwl,
+   device->CreateShaderResourceView(gamma_ramp_buffer_.Get(), &desc, handle);
+ }
+ 
++bool D3D12CommandProcessor::EdenHdrInitialize() {
++  if (eden_hdr_initialized_ || eden_hdr_failed_) {
++    return eden_hdr_initialized_;
++  }
++  eden_hdr_failed_ = true;
++  const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
++  ID3D12Device* device = provider.GetDevice();
++
++  // Compose pass: root constants + five one-descriptor tables (t0, t1, t2, u0, u1).
++  D3D12_ROOT_PARAMETER parameters[static_cast<size_t>(EdenHdrComposeRootParameter::kCount)];
++  D3D12_DESCRIPTOR_RANGE ranges[5];
++  parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++  parameters[0].Constants.ShaderRegister = 0;
++  parameters[0].Constants.RegisterSpace = 0;
++  parameters[0].Constants.Num32BitValues = sizeof(eden_hdr::ComposeConstants) / sizeof(u32);
++  parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  for (u32 i = 0; i < 5; ++i) {
++    ranges[i].RangeType = i < 3 ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
++    ranges[i].NumDescriptors = 1;
++    ranges[i].BaseShaderRegister = i < 3 ? i : i - 3;
++    ranges[i].RegisterSpace = 0;
++    ranges[i].OffsetInDescriptorsFromTableStart = 0;
++    D3D12_ROOT_PARAMETER& parameter = parameters[1 + i];
++    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    parameter.DescriptorTable.NumDescriptorRanges = 1;
++    parameter.DescriptorTable.pDescriptorRanges = &ranges[i];
++    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  }
++  D3D12_ROOT_SIGNATURE_DESC root_signature_desc = {};
++  root_signature_desc.NumParameters = static_cast<UINT>(EdenHdrComposeRootParameter::kCount);
++  root_signature_desc.pParameters = parameters;
++  *(eden_hdr_compose_root_signature_.ReleaseAndGetAddressOf()) =
++      gpu::d3d12::objects::CreateRootSignature(provider, root_signature_desc);
++  if (!eden_hdr_compose_root_signature_) {
++    REXGPU_ERROR("eden hdr: failed to create the compose root signature");
++    return false;
++  }
++  *(eden_hdr_compose_pipeline_.ReleaseAndGetAddressOf()) = gpu::d3d12::objects::CreateComputePipeline(
++      device, shaders::kEdenHdrComposeCS, sizeof(shaders::kEdenHdrComposeCS),
++      eden_hdr_compose_root_signature_.Get());
++  if (!eden_hdr_compose_pipeline_) {
++    REXGPU_ERROR("eden hdr: failed to create the compose pipeline");
++    return false;
++  }
++
++  // Statistics: a UAV buffer, a zero buffer to clear it and kQueueFrames readback slots of 256 bytes.
++  D3D12_RESOURCE_DESC buffer_desc;
++  gpu::d3d12::objects::FillBufferResourceDesc(buffer_desc, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
++  if (FAILED(device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesDefault,
++                                             provider.GetHeapFlagCreateNotZeroed(), &buffer_desc,
++                                             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
++                                             IID_PPV_ARGS(&eden_hdr_stats_buffer_)))) {
++    REXGPU_ERROR("eden hdr: failed to create the statistics buffer");
++    return false;
++  }
++  eden_hdr_stats_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
++  gpu::d3d12::objects::FillBufferResourceDesc(buffer_desc, 256, D3D12_RESOURCE_FLAG_NONE);
++  if (FAILED(device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesUpload,
++                                             D3D12_HEAP_FLAG_NONE, &buffer_desc,
++                                             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
++                                             IID_PPV_ARGS(&eden_hdr_stats_zero_)))) {
++    REXGPU_ERROR("eden hdr: failed to create the statistics zero buffer");
++    return false;
++  }
++  void* zero_mapping = nullptr;
++  D3D12_RANGE no_read = {0, 0};
++  if (FAILED(eden_hdr_stats_zero_->Map(0, &no_read, &zero_mapping))) {
++    return false;
++  }
++  std::memset(zero_mapping, 0, 256);
++  eden_hdr_stats_zero_->Unmap(0, nullptr);
++  gpu::d3d12::objects::FillBufferResourceDesc(buffer_desc, 256 * kQueueFrames, D3D12_RESOURCE_FLAG_NONE);
++  if (FAILED(device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesReadback,
++                                             D3D12_HEAP_FLAG_NONE, &buffer_desc,
++                                             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
++                                             IID_PPV_ARGS(&eden_hdr_stats_readback_)))) {
++    REXGPU_ERROR("eden hdr: failed to create the statistics readback buffer");
++    return false;
++  }
++  D3D12_RANGE read_all = {0, 256 * kQueueFrames};
++  if (FAILED(eden_hdr_stats_readback_->Map(0, &read_all,
++                                           reinterpret_cast<void**>(&eden_hdr_stats_readback_mapping_)))) {
++    eden_hdr_stats_readback_mapping_ = nullptr;
++  }
++
++  // RTV heap of the shadow (the texture itself is created on the first merge, at its size).
++  D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc = {};
++  rtv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
++  rtv_heap_desc.NumDescriptors = 1;
++  if (FAILED(device->CreateDescriptorHeap(&rtv_heap_desc, IID_PPV_ARGS(&eden_hdr_shadow_rtv_heap_)))) {
++    REXGPU_ERROR("eden hdr: failed to create the shadow RTV heap");
++    return false;
++  }
++
++  // Peak: EDEN_HDR_PEAK, else the highest peak reported by a display with HDR on, else 1000 nits.
++  const eden_hdr::Settings& settings = eden_hdr::Get();
++  f32 display_peak = 0.0f;
++  bool display_hdr = false;
++  Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
++  if (SUCCEEDED(provider.GetDXGIFactory()->QueryInterface(IID_PPV_ARGS(&factory)))) {
++    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
++    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
++      Microsoft::WRL::ComPtr<IDXGIOutput> output;
++      for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
++        Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
++        DXGI_OUTPUT_DESC1 desc;
++        if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&desc)) &&
++            desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
++          display_hdr = true;
++          display_peak = std::max(display_peak, desc.MaxLuminance);
++        }
++      }
++    }
++  }
++  eden_hdr_peak_nits_ = settings.peak_nits > 0.0f ? settings.peak_nits
++                                                  : (display_peak > 0.0f ? display_peak : 1000.0f);
++  REXGPU_INFO("eden hdr: ON. paper white {} nits, peak {} nits ({}), display HDR {}; scRGB swap chain, FXAA off",
++              settings.paper_white_nits, eden_hdr_peak_nits_,
++              settings.peak_nits > 0.0f ? "EDEN_HDR_PEAK" : (display_peak > 0.0f ? "reported by the display" : "default"),
++              display_hdr ? "on" : "OFF (turn it on in Windows display settings)");
++  eden_hdr_failed_ = false;
++  eden_hdr_initialized_ = true;
++  return true;
++}
++
++bool D3D12CommandProcessor::EdenHdrEnsureShadow(u32 width, u32 height) {
++  if (eden_hdr_shadow_ && eden_hdr_shadow_width_ == width && eden_hdr_shadow_height_ == height) {
++    return true;
++  }
++  const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
++  ID3D12Device* device = provider.GetDevice();
++  if (eden_hdr_shadow_) {
++    eden_hdr_shadow_->AddRef();
++    resources_for_deletion_.emplace_back(submission_current_, eden_hdr_shadow_.Get());
++    eden_hdr_shadow_.Reset();
++  }
++  D3D12_RESOURCE_DESC desc = {};
++  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++  desc.Width = width;
++  desc.Height = height;
++  desc.DepthOrArraySize = 1;
++  desc.MipLevels = 1;
++  desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
++  desc.SampleDesc.Count = 1;
++  desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++  desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++  if (FAILED(device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesDefault,
++                                             provider.GetHeapFlagCreateNotZeroed(), &desc,
++                                             D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
++                                             IID_PPV_ARGS(&eden_hdr_shadow_)))) {
++    REXGPU_ERROR("eden hdr: failed to create the {}x{} FP16 shadow", width, height);
++    return false;
++  }
++  eden_hdr_shadow_state_ = D3D12_RESOURCE_STATE_RENDER_TARGET;
++  eden_hdr_shadow_width_ = width;
++  eden_hdr_shadow_height_ = height;
++  device->CreateRenderTargetView(eden_hdr_shadow_.Get(), nullptr,
++                                 eden_hdr_shadow_rtv_heap_->GetCPUDescriptorHandleForHeapStart());
++  return true;
++}
++
++void D3D12CommandProcessor::EdenHdrReadStats() {
++  // The slot of this frame was last written kQueueFrames frames ago; BeginSubmission(true) awaited that frame.
++  const u32 slot = static_cast<u32>(frame_current_ % kQueueFrames);
++  const u64 slot_frame = eden_hdr_stats_slot_frame_[slot];
++  if (eden_hdr_stats_readback_mapping_ && slot_frame != UINT64_MAX && slot_frame <= frame_completed_) {
++    const u32* s = eden_hdr_stats_readback_mapping_ + slot * (256 / sizeof(u32));
++    ++eden_hdr_acc_frames_;
++    if (eden_hdr_stats_slot_shadow_[slot]) {
++      ++eden_hdr_acc_shadow_frames_;
++    }
++    for (u32 i = 0; i < 8; ++i) {
++      if (i != eden_hdr::kStatMaxNits && i != eden_hdr::kStatMaxNitsSDR) {
++        eden_hdr_acc_[i] += s[i];
++      }
++    }
++    eden_hdr_acc_max_nits_ = std::max(eden_hdr_acc_max_nits_, std::bit_cast<f32>(s[eden_hdr::kStatMaxNits]));
++    eden_hdr_acc_max_nits_sdr_ =
++        std::max(eden_hdr_acc_max_nits_sdr_, std::bit_cast<f32>(s[eden_hdr::kStatMaxNitsSDR]));
++  }
++  eden_hdr_stats_slot_frame_[slot] = UINT64_MAX;
++  static const u64 log_every = [] {
++    const char* e = std::getenv("EDEN_HDR_LOG_EVERY");
++    u64 v = e ? static_cast<u64>(std::strtoull(e, nullptr, 10)) : u64(600);
++    return v ? v : u64(600);
++  }();
++  if (eden_hdr_acc_frames_ >= log_every) {
++    const f64 pixels = static_cast<f64>(std::max<u64>(eden_hdr_acc_[eden_hdr::kStatPixels], 1));
++    const u64 over = eden_hdr_acc_[eden_hdr::kStatShadowOver1];
++    REXGPU_INFO(
++        "eden hdr stats f{}: {} frames, {} with shadow; shadow >1 in {:.2f}% of pixels, {:.1f}% of those to SDR; "
++        "output above paper white {:.2f}%; max {:.0f} nits (SDR alone {:.0f}); 8-bit == saturate(shadow) in "
++        "{:.1f}% (r/b swapped {:.1f}%); {} shadow draws",
++        frame_current_, eden_hdr_acc_frames_, eden_hdr_acc_shadow_frames_, 100.0 * over / pixels,
++        over ? 100.0 * eden_hdr_acc_[eden_hdr::kStatOver1ToSDR] / over : 0.0,
++        100.0 * eden_hdr_acc_[eden_hdr::kStatOutAbovePaper] / pixels, eden_hdr_acc_max_nits_,
++        eden_hdr_acc_max_nits_sdr_, 100.0 * eden_hdr_acc_[eden_hdr::kStatMatch] / pixels,
++        100.0 * eden_hdr_acc_[eden_hdr::kStatMatchSwappedRB] / pixels, eden_hdr_shadow_draws_);
++    eden_hdr_acc_frames_ = eden_hdr_acc_shadow_frames_ = 0;
++    std::fill(std::begin(eden_hdr_acc_), std::end(eden_hdr_acc_), u64(0));
++    eden_hdr_acc_max_nits_ = eden_hdr_acc_max_nits_sdr_ = 0.0f;
++    eden_hdr_shadow_draws_ = 0;
++  }
++}
++
+ }  // namespace rex::gpu::d3d12
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index cdf469c..86f8acf 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -717,6 +717,46 @@ class D3D12CommandProcessor : public CommandProcessor {
+   D3D_PRIMITIVE_TOPOLOGY primitive_topology_;
+ 
+   std::vector<draw_state::MemExportRange> memexport_ranges_;
++
++  // eden (HDR), see gpu/xenos/eden_hdr.h. Nothing of this is created without EDEN_HDR=1.
++  enum class EdenHdrComposeRootParameter : u8 {
++    kConstants,
++    kFinal,
++    kShadow,
++    kSDR,
++    kOutput,
++    kStats,
++
++    kCount,
++  };
++  bool EdenHdrInitialize();
++  bool EdenHdrEnsureShadow(u32 width, u32 height);
++  void EdenHdrReadStats();
++  bool eden_hdr_initialized_ = false;
++  bool eden_hdr_failed_ = false;
++  Microsoft::WRL::ComPtr<ID3D12Resource> eden_hdr_shadow_;
++  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> eden_hdr_shadow_rtv_heap_;
++  D3D12_RESOURCE_STATES eden_hdr_shadow_state_ = D3D12_RESOURCE_STATE_RENDER_TARGET;
++  u32 eden_hdr_shadow_width_ = 0;
++  u32 eden_hdr_shadow_height_ = 0;
++  u64 eden_hdr_shadow_frame_ = UINT64_MAX;
++  u64 eden_hdr_shadow_draws_ = 0;
++  Microsoft::WRL::ComPtr<ID3D12RootSignature> eden_hdr_compose_root_signature_;
++  Microsoft::WRL::ComPtr<ID3D12PipelineState> eden_hdr_compose_pipeline_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> eden_hdr_stats_buffer_;
++  D3D12_RESOURCE_STATES eden_hdr_stats_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
++  Microsoft::WRL::ComPtr<ID3D12Resource> eden_hdr_stats_zero_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> eden_hdr_stats_readback_;
++  u32* eden_hdr_stats_readback_mapping_ = nullptr;
++  u64 eden_hdr_stats_slot_frame_[kQueueFrames] = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
++  bool eden_hdr_stats_slot_shadow_[kQueueFrames] = {};
++  f32 eden_hdr_peak_nits_ = 0.0f;
++  // Accumulated statistics for the log (EDEN_HDR_LOG_EVERY frames, default 600).
++  u64 eden_hdr_acc_frames_ = 0;
++  u64 eden_hdr_acc_shadow_frames_ = 0;
++  u64 eden_hdr_acc_[8] = {};
++  f32 eden_hdr_acc_max_nits_ = 0.0f;
++  f32 eden_hdr_acc_max_nits_sdr_ = 0.0f;
+ };
+ 
+ }  // namespace rex::gpu::d3d12
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_immediate_drawer.cpp b/src/gpu/xenos/host/d3d12/d3d12_immediate_drawer.cpp
+index 86bdceb..353323f 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_immediate_drawer.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_immediate_drawer.cpp
+@@ -146,7 +146,7 @@ bool D3D12ImmediateDrawer::Initialize() {
+   pipeline_desc.InputLayout.NumElements = static_cast<UINT>(rex::CountOf(pipeline_input_elements));
+   pipeline_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+   pipeline_desc.NumRenderTargets = 1;
+-  pipeline_desc.RTVFormats[0] = D3D12Presenter::kSwapChainFormat;
++  pipeline_desc.RTVFormats[0] = D3D12Presenter::GetSwapChainFormat();
+   pipeline_desc.SampleDesc.Count = 1;
+   if (FAILED(
+           device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline_triangle_)))) {
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+index 5d8983c..73f7349 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+@@ -87,6 +87,9 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
+       if (swap_chain_resized) {
+         paint_context_.swap_chain_width = new_swap_chain_width;
+         paint_context_.swap_chain_height = new_swap_chain_height;
++        if (eden_hdr::Enabled()) {
++          paint_context_.swap_chain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
++        }
+       }
+     }
+     if (!swap_chain_resized) {
+@@ -100,7 +103,7 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
+     DXGI_SWAP_CHAIN_DESC1 swap_chain_desc;
+     swap_chain_desc.Width = static_cast<UINT>(new_swap_chain_width);
+     swap_chain_desc.Height = static_cast<UINT>(new_swap_chain_height);
+-    swap_chain_desc.Format = kSwapChainFormat;
++    swap_chain_desc.Format = GetSwapChainFormat();
+     swap_chain_desc.Stereo = FALSE;
+     swap_chain_desc.SampleDesc.Count = 1;
+     swap_chain_desc.SampleDesc.Quality = 0;
+@@ -145,6 +148,14 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
+                  "D3D12Presenter: Failed to get version 3 of the swap chain "
+                  "interface");
+     }
++    // eden (HDR): scRGB (linear, BT.709 primaries, 1.0 = 80 nits).
++    if (eden_hdr::Enabled()) {
++      UINT eden_support = 0;
++      paint_context_.swap_chain->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &eden_support);
++      HRESULT eden_result = paint_context_.swap_chain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
++      REXUI_INFO("eden hdr: scRGB swap chain {}x{}, color space support {:#x}, SetColorSpace1 {:#x}",
++                 new_swap_chain_width, new_swap_chain_height, eden_support, static_cast<u32>(eden_result));
++    }
+     // Any failure from here on must call DestroySwapChain before returning.
+     paint_context_.swap_chain_width = new_swap_chain_width;
+     paint_context_.swap_chain_height = new_swap_chain_height;
+@@ -171,7 +182,7 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
+   rtv_desc.Texture2D.PlaneSlice = 0;
+   for (u32 i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
+     ID3D12Resource* swap_chain_buffer = paint_context_.swap_chain_buffers[i].Get();
+-    rtv_desc.Format = kSwapChainFormat;
++    rtv_desc.Format = GetSwapChainFormat();
+     device->CreateRenderTargetView(
+         swap_chain_buffer, &rtv_desc,
+         provider_.OffsetRTVDescriptor(rtv_heap_start, PaintContext::kRTVIndexSwapChainBuffer0 + i));
+@@ -213,7 +224,7 @@ bool D3D12Presenter::DriverRefreshGuestOutput(
+     guest_output_resource_new_desc.Height = frontbuffer_height;
+     guest_output_resource_new_desc.DepthOrArraySize = 1;
+     guest_output_resource_new_desc.MipLevels = 1;
+-    guest_output_resource_new_desc.Format = kGuestOutputFormat;
++    guest_output_resource_new_desc.Format = GetGuestOutputFormat();
+     guest_output_resource_new_desc.SampleDesc.Count = 1;
+     guest_output_resource_new_desc.SampleDesc.Quality = 0;
+     guest_output_resource_new_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+@@ -337,7 +348,7 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
+         paint_context_.guest_output_resource_paint_refs[guest_output_resource_paint_ref_index] =
+             std::make_pair(static_cast<UINT64>(0), guest_output_resource);
+         D3D12_SHADER_RESOURCE_VIEW_DESC guest_output_resource_srv_desc;
+-        guest_output_resource_srv_desc.Format = kGuestOutputFormat;
++        guest_output_resource_srv_desc.Format = GetGuestOutputFormat();
+         guest_output_resource_srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+         guest_output_resource_srv_desc.Shader4ComponentMapping =
+             D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+@@ -671,7 +682,7 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
+         guest_output_paint_root_signatures_[GetGuestOutputPaintRootSignatureIndex(
+                                                 guest_output_paint_effect)]
+             .Get();
+-    guest_output_paint_pipeline_desc.RTVFormats[0] = kSwapChainFormat;
++    guest_output_paint_pipeline_desc.RTVFormats[0] = GetSwapChainFormat();
+     if (FAILED(device->CreateGraphicsPipelineState(
+             &guest_output_paint_pipeline_desc, IID_PPV_ARGS(&guest_output_paint_pipelines_[i])))) {
+       REXUI_FAIL(false,
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.h b/src/gpu/xenos/host/d3d12/d3d12_presenter.h
+index f695379..f896697 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.h
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include "gpu/xenos/eden_hdr.h"
+ #include <array>
+ #include <memory>
+ #include <utility>
+@@ -53,12 +54,17 @@ class D3D12Presenter final : public Presenter {
+                           const XenosGraphicsDriverBase& driver, const D3D12Provider& provider)
+       : Presenter(std::move(host_gpu_loss_callback), driver), provider_(provider) {}
+ 
+-  static constexpr DXGI_FORMAT kGuestOutputFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
++  // eden (HDR): with EDEN_HDR=1 the guest output and the swap chain are FP16 scRGB.
++  static DXGI_FORMAT GetGuestOutputFormat() {
++    return eden_hdr::Enabled() ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R10G10B10A2_UNORM;
++  }
+   static constexpr D3D12_RESOURCE_STATES kGuestOutputInternalState =
+       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+ 
+   /** Format used internally by Windows composition. */
+-  static constexpr DXGI_FORMAT kSwapChainFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
++  static DXGI_FORMAT GetSwapChainFormat() {
++    return eden_hdr::Enabled() ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
++  }
+ 
+   /** Refresh context whose callback must use the main direct queue of the provider. */
+   class D3D12GuestOutputRefreshContext final : public GuestOutputRefreshContext {
+diff --git a/src/gpu/xenos/shaders/bytecode/d3d12_5_1/eden_hdr_compose_cs.h b/src/gpu/xenos/shaders/bytecode/d3d12_5_1/eden_hdr_compose_cs.h
+new file mode 100644
+index 0000000..6d3cfb7
+--- /dev/null
++++ b/src/gpu/xenos/shaders/bytecode/d3d12_5_1/eden_hdr_compose_cs.h
+@@ -0,0 +1,986 @@
++#if 0
++//
++// Generated by Microsoft (R) HLSL Shader Compiler 10.1
++//
++//
++// Buffer Definitions: 
++//
++// cbuffer EdenHdrComposeConstants
++// {
++//
++//   uint2 eden_out_size;               // Offset:    0 Size:     8
++//   uint2 eden_shadow_size;            // Offset:    8 Size:     8
++//   float eden_paper_scale;            // Offset:   16 Size:     4
++//   float eden_peak_rel;               // Offset:   20 Size:     4
++//   float eden_gamma;                  // Offset:   24 Size:     4
++//   uint eden_flags;                   // Offset:   28 Size:     4
++//   float eden_blend_lo;               // Offset:   32 Size:     4
++//   float eden_blend_hi;               // Offset:   36 Size:     4
++//   uint2 eden_pad;                    // Offset:   40 Size:     8 [unused]
++//
++// }
++//
++//
++// Resource Bindings:
++//
++// Name                                 Type  Format         Dim      ID      HLSL Bind  Count
++// ------------------------------ ---------- ------- ----------- ------- -------------- ------
++// eden_final                        texture  float4          2d      T0             t0      1 
++// eden_shadow                       texture  float4          2d      T1             t1      1 
++// eden_sdr                          texture  float4          2d      T2             t2      1 
++// eden_output                           UAV  float4          2d      U0             u0      1 
++// eden_stats                            UAV    byte         r/w      U1             u1      1 
++// EdenHdrComposeConstants           cbuffer      NA          NA     CB0            cb0      1 
++//
++//
++//
++// Input signature:
++//
++// Name                 Index   Mask Register SysValue  Format   Used
++// -------------------- ----- ------ -------- -------- ------- ------
++// no Input
++//
++// Output signature:
++//
++// Name                 Index   Mask Register SysValue  Format   Used
++// -------------------- ----- ------ -------- -------- ------- ------
++// no Output
++cs_5_1
++dcl_globalFlags refactoringAllowed
++dcl_constantbuffer CB0[0:0][3], immediateIndexed, space=0
++dcl_resource_texture2d (float,float,float,float) T0[0:0], space=0
++dcl_resource_texture2d (float,float,float,float) T1[1:1], space=0
++dcl_resource_texture2d (float,float,float,float) T2[2:2], space=0
++dcl_uav_typed_texture2d (float,float,float,float) U0[0:0], space=0
++dcl_uav_raw U1[1:1], space=0
++dcl_input vThreadIDInGroupFlattened
++dcl_input vThreadID.xy
++dcl_temps 6
++dcl_tgsm_structured g0, 4, 8
++dcl_thread_group 16, 8, 1
++ult r0.x, vThreadIDInGroupFlattened.x, l(8)
++if_nz r0.x
++  store_structured g0.x, vThreadIDInGroupFlattened.x, l(0), l(0)
++endif 
++sync_g_t
++ult r0.yz, vThreadID.xxyx, CB0[0][0].xxyx
++and r0.y, r0.z, r0.y
++if_nz r0.y
++  mov r1.xy, vThreadID.xyxx
++  mov r1.zw, l(0,0,0,0)
++  ld r0.yzw, r1.xyww, T2[2].wxyz
++  mov_sat r0.yzw, r0.yyzw
++  log r0.yzw, r0.yyzw
++  mul r0.yzw, r0.yyzw, CB0[0][1].zzzz
++  exp r0.yzw, r0.yyzw
++  and r2.x, CB0[0][1].w, l(1)
++  if_nz r2.x
++    iadd r2.xy, CB0[0][0].zwzz, l(-1, -1, 0, 0)
++    umin r2.xy, r2.xyxx, vThreadID.xyxx
++    mov r2.zw, l(0,0,0,0)
++    ld r2.xyz, r2.xyzw, T1[1].xyzw
++    max r2.xyz, r2.xzyx, l(0.000000, 0.000000, 0.000000, 0.000000)
++    and r2.w, CB0[0][1].w, l(2)
++    if_nz r2.w
++      mov r2.xy, r2.yxyy
++    endif 
++    ld r1.xyz, r1.xyzw, T0[0].xyzw
++    min r3.xyz, r2.yzxy, l(1.000000, 1.000000, 1.000000, 0.000000)
++    add r4.xyz, -r1.xyzx, r3.zyxz
++    max r1.w, |r4.z|, |r4.y|
++    max r1.w, r1.w, |r4.x|
++    add r1.xyz, -r1.xyzx, r3.xyzx
++    max r1.y, |r1.z|, |r1.y|
++    max r1.x, r1.y, |r1.x|
++    add r1.y, -CB0[0][2].x, CB0[0][2].y
++    add r1.z, r1.w, -CB0[0][2].x
++    div r1.y, l(1.000000, 1.000000, 1.000000, 1.000000), r1.y
++    mul_sat r1.y, r1.y, r1.z
++    mad r1.z, r1.y, l(-2.000000), l(3.000000)
++    mul r1.y, r1.y, r1.y
++    mul r2.w, r1.y, r1.z
++    log r3.xyz, r2.xzyx
++    mul r3.xyz, r3.xyzx, CB0[0][1].zzzz
++    exp r3.xyz, r3.xyzx
++    add r3.w, CB0[0][1].y, l(-1.000000)
++    max r3.w, r3.w, l(0.000100)
++    ge r4.xyz, l(1.000000, 1.000000, 1.000000, 0.000000), r3.xyzx
++    add r5.xyz, r3.xyzx, l(-1.000000, -1.000000, -1.000000, 0.000000)
++    div r5.xyz, -r5.xyzx, r3.wwww
++    mul r5.xyz, r5.xyzx, l(1.442695, 1.442695, 1.442695, 0.000000)
++    exp r5.xyz, r5.xyzx
++    add r5.xyz, -r5.xyzx, l(1.000000, 1.000000, 1.000000, 0.000000)
++    mad r5.xyz, r3.wwww, r5.xyzx, l(1.000000, 1.000000, 1.000000, 0.000000)
++    movc r4.xyz, r4.xyzx, r3.xyzx, r5.xyzx
++    min r3.xyz, r3.xyzx, l(1.000000, 1.000000, 1.000000, 0.000000)
++    add r3.xyz, -r3.xyzx, r4.xyzx
++    max r3.xyz, r3.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)
++    mad r1.y, -r1.z, r1.y, l(1.000000)
++    mad r3.xyz, r3.xyzx, r1.yyyy, r0.yzwy
++    lt r2.xyz, l(1.000000, 1.000000, 1.000000, 0.000000), r2.xzyx
++    or r1.y, r2.y, r2.x
++    or r1.y, r2.z, r1.y
++    and r2.x, r1.y, l(1)
++    lt r1.z, l(0.500000), r2.w
++    and r1.y, r1.z, r1.y
++    and r2.y, r1.y, l(1)
++    ge r1.xy, CB0[0][2].xxxx, r1.xwxx
++    and r4.xy, r1.yxyy, l(1, 1, 0, 0)
++  else 
++    mov r3.xyz, r0.yzwy
++    mov r2.xy, l(0,0,0,0)
++    mov r4.xy, l(0,0,0,0)
++  endif 
++  mul r1.xyz, r3.xyzx, CB0[0][1].xxxx
++  mov r1.w, l(1.000000)
++  store_uav_typed U0[0].xyzw, vThreadID.xyyy, r1.xyzw
++  atomic_iadd g0, l(0, 0, 0, 0), l(1)
++  if_nz r2.x
++    atomic_iadd g0, l(1, 0, 0, 0), l(1)
++  endif 
++  if_nz r2.y
++    atomic_iadd g0, l(2, 0, 0, 0), l(1)
++  endif 
++  max r1.w, r3.z, r3.y
++  max r1.w, r1.w, r3.x
++  lt r1.w, l(1.001000), r1.w
++  if_nz r1.w
++    atomic_iadd g0, l(3, 0, 0, 0), l(1)
++  endif 
++  max r1.y, r1.z, r1.y
++  max r1.x, r1.y, r1.x
++  mul r1.x, r1.x, l(80.000000)
++  atomic_umax g0, l(4, 0, 0, 0), r1.x
++  max r0.z, r0.w, r0.z
++  max r0.y, r0.z, r0.y
++  mul r0.y, r0.y, CB0[0][1].x
++  mul r0.y, r0.y, l(80.000000)
++  atomic_umax g0, l(5, 0, 0, 0), r0.y
++  if_nz r4.x
++    atomic_iadd g0, l(6, 0, 0, 0), l(1)
++  endif 
++  if_nz r4.y
++    atomic_iadd g0, l(7, 0, 0, 0), l(1)
++  endif 
++endif 
++sync_g_t
++ld_structured r0.y, vThreadIDInGroupFlattened.x, l(0), g0.xxxx
++ine r0.z, r0.y, l(0)
++and r0.x, r0.z, r0.x
++if_nz r0.x
++  ieq r0.xz, vThreadIDInGroupFlattened.xxxx, l(4, 0, 5, 0)
++  or r0.x, r0.z, r0.x
++  if_nz r0.x
++    ishl r0.x, vThreadIDInGroupFlattened.x, l(2)
++    imm_atomic_umax r1.x, U1[1], r0.x, r0.y
++  else 
++    ishl r0.x, vThreadIDInGroupFlattened.x, l(2)
++    imm_atomic_iadd r0.x, U1[1], r0.x, r0.y
++  endif 
++endif 
++ret 
++// Approximately 121 instruction slots used
++#endif
++
++const BYTE kEdenHdrComposeCS[] =
++{
++     68,  88,  66,  67,   8,  41, 
++    187,  96, 192,  13,  19, 201, 
++     74, 189,  73,  14, 210, 137, 
++    107, 224,   1,   0,   0,   0, 
++    184,  18,   0,   0,   5,   0, 
++      0,   0,  52,   0,   0,   0, 
++     92,   4,   0,   0, 108,   4, 
++      0,   0, 124,   4,   0,   0, 
++     28,  18,   0,   0,  82,  68, 
++     69,  70,  32,   4,   0,   0, 
++      1,   0,   0,   0, 124,   1, 
++      0,   0,   6,   0,   0,   0, 
++     60,   0,   0,   0,   1,   5, 
++     83,  67,   0, 133,   0,   0, 
++    245,   3,   0,   0,  19,  19, 
++     68,  37,  60,   0,   0,   0, 
++     24,   0,   0,   0,  40,   0, 
++      0,   0,  40,   0,   0,   0, 
++     36,   0,   0,   0,  12,   0, 
++      0,   0,   0,   0,   0,   0, 
++     44,   1,   0,   0,   2,   0, 
++      0,   0,   5,   0,   0,   0, 
++      4,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++      1,   0,   0,   0,  12,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  55,   1, 
++      0,   0,   2,   0,   0,   0, 
++      5,   0,   0,   0,   4,   0, 
++      0,   0, 255, 255, 255, 255, 
++      1,   0,   0,   0,   1,   0, 
++      0,   0,  12,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,  67,   1,   0,   0, 
++      2,   0,   0,   0,   5,   0, 
++      0,   0,   4,   0,   0,   0, 
++    255, 255, 255, 255,   2,   0, 
++      0,   0,   1,   0,   0,   0, 
++     12,   0,   0,   0,   0,   0, 
++      0,   0,   2,   0,   0,   0, 
++     76,   1,   0,   0,   4,   0, 
++      0,   0,   5,   0,   0,   0, 
++      4,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++      1,   0,   0,   0,  12,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  88,   1, 
++      0,   0,   8,   0,   0,   0, 
++      6,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,  99,   1,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++    101, 100, 101, 110,  95, 102, 
++    105, 110,  97, 108,   0, 101, 
++    100, 101, 110,  95, 115, 104, 
++     97, 100, 111, 119,   0, 101, 
++    100, 101, 110,  95, 115, 100, 
++    114,   0, 101, 100, 101, 110, 
++     95, 111, 117, 116, 112, 117, 
++    116,   0, 101, 100, 101, 110, 
++     95, 115, 116,  97, 116, 115, 
++      0,  69, 100, 101, 110,  72, 
++    100, 114,  67, 111, 109, 112, 
++    111, 115, 101,  67, 111, 110, 
++    115, 116,  97, 110, 116, 115, 
++      0, 171,  99,   1,   0,   0, 
++      9,   0,   0,   0, 148,   1, 
++      0,   0,  48,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0, 252,   2,   0,   0, 
++      0,   0,   0,   0,   8,   0, 
++      0,   0,   2,   0,   0,   0, 
++     16,   3,   0,   0,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++     52,   3,   0,   0,   8,   0, 
++      0,   0,   8,   0,   0,   0, 
++      2,   0,   0,   0,  16,   3, 
++      0,   0,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0,  69,   3, 
++      0,   0,  16,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0,  92,   3,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 128,   3,   0,   0, 
++     20,   0,   0,   0,   4,   0, 
++      0,   0,   2,   0,   0,   0, 
++     92,   3,   0,   0,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    142,   3,   0,   0,  24,   0, 
++      0,   0,   4,   0,   0,   0, 
++      2,   0,   0,   0,  92,   3, 
++      0,   0,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 153,   3, 
++      0,   0,  28,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0, 172,   3,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 208,   3,   0,   0, 
++     32,   0,   0,   0,   4,   0, 
++      0,   0,   2,   0,   0,   0, 
++     92,   3,   0,   0,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    222,   3,   0,   0,  36,   0, 
++      0,   0,   4,   0,   0,   0, 
++      2,   0,   0,   0,  92,   3, 
++      0,   0,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 236,   3, 
++      0,   0,  40,   0,   0,   0, 
++      8,   0,   0,   0,   0,   0, 
++      0,   0,  16,   3,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 101, 100, 101, 110, 
++     95, 111, 117, 116,  95, 115, 
++    105, 122, 101,   0, 117, 105, 
++    110, 116,  50,   0,   1,   0, 
++     19,   0,   1,   0,   2,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     10,   3,   0,   0, 101, 100, 
++    101, 110,  95, 115, 104,  97, 
++    100, 111, 119,  95, 115, 105, 
++    122, 101,   0, 101, 100, 101, 
++    110,  95, 112,  97, 112, 101, 
++    114,  95, 115,  99,  97, 108, 
++    101,   0, 102, 108, 111,  97, 
++    116,   0,   0,   0,   3,   0, 
++      1,   0,   1,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  86,   3, 
++      0,   0, 101, 100, 101, 110, 
++     95, 112, 101,  97, 107,  95, 
++    114, 101, 108,   0, 101, 100, 
++    101, 110,  95, 103,  97, 109, 
++    109,  97,   0, 101, 100, 101, 
++    110,  95, 102, 108,  97, 103, 
++    115,   0, 100, 119, 111, 114, 
++    100,   0, 171, 171,   0,   0, 
++     19,   0,   1,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++    164,   3,   0,   0, 101, 100, 
++    101, 110,  95,  98, 108, 101, 
++    110, 100,  95, 108, 111,   0, 
++    101, 100, 101, 110,  95,  98, 
++    108, 101, 110, 100,  95, 104, 
++    105,   0, 101, 100, 101, 110, 
++     95, 112,  97, 100,   0,  77, 
++    105,  99, 114, 111, 115, 111, 
++    102, 116,  32,  40,  82,  41, 
++     32,  72,  76,  83,  76,  32, 
++     83, 104,  97, 100, 101, 114, 
++     32,  67, 111, 109, 112, 105, 
++    108, 101, 114,  32,  49,  48, 
++     46,  49,   0, 171, 171, 171, 
++     73,  83,  71,  78,   8,   0, 
++      0,   0,   0,   0,   0,   0, 
++      8,   0,   0,   0,  79,  83, 
++     71,  78,   8,   0,   0,   0, 
++      0,   0,   0,   0,   8,   0, 
++      0,   0,  83,  72,  69,  88, 
++    152,  13,   0,   0,  81,   0, 
++      5,   0, 102,   3,   0,   0, 
++    106,   8,   0,   1,  89,   0, 
++      0,   7,  70, 142,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      3,   0,   0,   0,   0,   0, 
++      0,   0,  88,  24,   0,   7, 
++     70, 126,  48,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  85,  85, 
++      0,   0,   0,   0,   0,   0, 
++     88,  24,   0,   7,  70, 126, 
++     48,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,   1,   0, 
++      0,   0,  85,  85,   0,   0, 
++      0,   0,   0,   0,  88,  24, 
++      0,   7,  70, 126,  48,   0, 
++      2,   0,   0,   0,   2,   0, 
++      0,   0,   2,   0,   0,   0, 
++     85,  85,   0,   0,   0,   0, 
++      0,   0, 156,  24,   0,   7, 
++     70, 238,  49,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  85,  85, 
++      0,   0,   0,   0,   0,   0, 
++    157,   0,   0,   6,  70, 238, 
++     49,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++     95,   0,   0,   2,   0,  64, 
++      2,   0,  95,   0,   0,   2, 
++     50,   0,   2,   0, 104,   0, 
++      0,   2,   6,   0,   0,   0, 
++    160,   0,   0,   5,   0, 240, 
++     17,   0,   0,   0,   0,   0, 
++      4,   0,   0,   0,   8,   0, 
++      0,   0, 155,   0,   0,   4, 
++     16,   0,   0,   0,   8,   0, 
++      0,   0,   1,   0,   0,   0, 
++     79,   0,   0,   6,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++     10,  64,   2,   0,   1,  64, 
++      0,   0,   8,   0,   0,   0, 
++     31,   0,   4,   3,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++    168,   0,   0,   8,  18, 240, 
++     17,   0,   0,   0,   0,   0, 
++     10,  64,   2,   0,   1,  64, 
++      0,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,   0,  21,   0,   0,   1, 
++    190,  24,   0,   1,  79,   0, 
++      0,   8,  98,   0,  16,   0, 
++      0,   0,   0,   0,   6,   1, 
++      2,   0,   6, 129,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   7,  34,   0, 
++     16,   0,   0,   0,   0,   0, 
++     42,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,  31,   0, 
++      4,   3,  26,   0,  16,   0, 
++      0,   0,   0,   0,  54,   0, 
++      0,   4,  50,   0,  16,   0, 
++      1,   0,   0,   0,  70,   0, 
++      2,   0,  54,   0,   0,   8, 
++    194,   0,  16,   0,   1,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  45,   0, 
++      0,   8, 226,   0,  16,   0, 
++      0,   0,   0,   0,  70,  15, 
++     16,   0,   1,   0,   0,   0, 
++     54, 121,  32,   0,   2,   0, 
++      0,   0,   2,   0,   0,   0, 
++     54,  32,   0,   5, 226,   0, 
++     16,   0,   0,   0,   0,   0, 
++     86,  14,  16,   0,   0,   0, 
++      0,   0,  47,   0,   0,   5, 
++    226,   0,  16,   0,   0,   0, 
++      0,   0,  86,  14,  16,   0, 
++      0,   0,   0,   0,  56,   0, 
++      0,   9, 226,   0,  16,   0, 
++      0,   0,   0,   0,  86,  14, 
++     16,   0,   0,   0,   0,   0, 
++    166, 138,  48,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,  25,   0, 
++      0,   5, 226,   0,  16,   0, 
++      0,   0,   0,   0,  86,  14, 
++     16,   0,   0,   0,   0,   0, 
++      1,   0,   0,   9,  18,   0, 
++     16,   0,   2,   0,   0,   0, 
++     58, 128,  48,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   1,   0,   0,   0, 
++     31,   0,   4,   3,  10,   0, 
++     16,   0,   2,   0,   0,   0, 
++     30,   0,   0,  12,  50,   0, 
++     16,   0,   2,   0,   0,   0, 
++    230, 138,  48,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   2,  64, 
++      0,   0, 255, 255, 255, 255, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     84,   0,   0,   6,  50,   0, 
++     16,   0,   2,   0,   0,   0, 
++     70,   0,  16,   0,   2,   0, 
++      0,   0,  70,   0,   2,   0, 
++     54,   0,   0,   8, 194,   0, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  45,   0,   0,   8, 
++    114,   0,  16,   0,   2,   0, 
++      0,   0,  70,  14,  16,   0, 
++      2,   0,   0,   0,  70, 126, 
++     32,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,  52,   0, 
++      0,  10, 114,   0,  16,   0, 
++      2,   0,   0,   0, 134,   1, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   9, 
++    130,   0,  16,   0,   2,   0, 
++      0,   0,  58, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   2,   0, 
++      0,   0,  31,   0,   4,   3, 
++     58,   0,  16,   0,   2,   0, 
++      0,   0,  54,   0,   0,   5, 
++     50,   0,  16,   0,   2,   0, 
++      0,   0,  22,   5,  16,   0, 
++      2,   0,   0,   0,  21,   0, 
++      0,   1,  45,   0,   0,   8, 
++    114,   0,  16,   0,   1,   0, 
++      0,   0,  70,  14,  16,   0, 
++      1,   0,   0,   0,  70, 126, 
++     32,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  51,   0, 
++      0,  10, 114,   0,  16,   0, 
++      3,   0,   0,   0, 150,   4, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++      0,   0, 128,  63,   0,   0, 
++      0,   0,   0,   0,   0,   8, 
++    114,   0,  16,   0,   4,   0, 
++      0,   0,  70,   2,  16, 128, 
++     65,   0,   0,   0,   1,   0, 
++      0,   0, 102,   8,  16,   0, 
++      3,   0,   0,   0,  52,   0, 
++      0,   9, 130,   0,  16,   0, 
++      1,   0,   0,   0,  42,   0, 
++     16, 128, 129,   0,   0,   0, 
++      4,   0,   0,   0,  26,   0, 
++     16, 128, 129,   0,   0,   0, 
++      4,   0,   0,   0,  52,   0, 
++      0,   8, 130,   0,  16,   0, 
++      1,   0,   0,   0,  58,   0, 
++     16,   0,   1,   0,   0,   0, 
++     10,   0,  16, 128, 129,   0, 
++      0,   0,   4,   0,   0,   0, 
++      0,   0,   0,   8, 114,   0, 
++     16,   0,   1,   0,   0,   0, 
++     70,   2,  16, 128,  65,   0, 
++      0,   0,   1,   0,   0,   0, 
++     70,   2,  16,   0,   3,   0, 
++      0,   0,  52,   0,   0,   9, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  42,   0,  16, 128, 
++    129,   0,   0,   0,   1,   0, 
++      0,   0,  26,   0,  16, 128, 
++    129,   0,   0,   0,   1,   0, 
++      0,   0,  52,   0,   0,   8, 
++     18,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,  10,   0, 
++     16, 128, 129,   0,   0,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,  12,  34,   0,  16,   0, 
++      1,   0,   0,   0,  10, 128, 
++     48, 128,  65,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   2,   0,   0,   0, 
++     26, 128,  48,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      2,   0,   0,   0,   0,   0, 
++      0,  10,  66,   0,  16,   0, 
++      1,   0,   0,   0,  58,   0, 
++     16,   0,   1,   0,   0,   0, 
++     10, 128,  48, 128,  65,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   2,   0, 
++      0,   0,  14,   0,   0,  10, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0, 128,  63,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++      0,   0, 128,  63,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++     56,  32,   0,   7,  34,   0, 
++     16,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0,  42,   0,  16,   0, 
++      1,   0,   0,   0,  50,   0, 
++      0,   9,  66,   0,  16,   0, 
++      1,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0, 192,   1,  64,   0,   0, 
++      0,   0,  64,  64,  56,   0, 
++      0,   7,  34,   0,  16,   0, 
++      1,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0,  56,   0,   0,   7, 
++    130,   0,  16,   0,   2,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,  42,   0, 
++     16,   0,   1,   0,   0,   0, 
++     47,   0,   0,   5, 114,   0, 
++     16,   0,   3,   0,   0,   0, 
++    134,   1,  16,   0,   2,   0, 
++      0,   0,  56,   0,   0,   9, 
++    114,   0,  16,   0,   3,   0, 
++      0,   0,  70,   2,  16,   0, 
++      3,   0,   0,   0, 166, 138, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,  25,   0,   0,   5, 
++    114,   0,  16,   0,   3,   0, 
++      0,   0,  70,   2,  16,   0, 
++      3,   0,   0,   0,   0,   0, 
++      0,   9, 130,   0,  16,   0, 
++      3,   0,   0,   0,  26, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0, 128, 191,  52,   0, 
++      0,   7, 130,   0,  16,   0, 
++      3,   0,   0,   0,  58,   0, 
++     16,   0,   3,   0,   0,   0, 
++      1,  64,   0,   0,  23, 183, 
++    209,  56,  29,   0,   0,  10, 
++    114,   0,  16,   0,   4,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0, 128,  63,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   3,   0,   0,   0, 
++      0,   0,   0,  10, 114,   0, 
++     16,   0,   5,   0,   0,   0, 
++     70,   2,  16,   0,   3,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0, 128, 191,   0,   0, 
++    128, 191,   0,   0, 128, 191, 
++      0,   0,   0,   0,  14,   0, 
++      0,   8, 114,   0,  16,   0, 
++      5,   0,   0,   0,  70,   2, 
++     16, 128,  65,   0,   0,   0, 
++      5,   0,   0,   0, 246,  15, 
++     16,   0,   3,   0,   0,   0, 
++     56,   0,   0,  10, 114,   0, 
++     16,   0,   5,   0,   0,   0, 
++     70,   2,  16,   0,   5,   0, 
++      0,   0,   2,  64,   0,   0, 
++     59, 170, 184,  63,  59, 170, 
++    184,  63,  59, 170, 184,  63, 
++      0,   0,   0,   0,  25,   0, 
++      0,   5, 114,   0,  16,   0, 
++      5,   0,   0,   0,  70,   2, 
++     16,   0,   5,   0,   0,   0, 
++      0,   0,   0,  11, 114,   0, 
++     16,   0,   5,   0,   0,   0, 
++     70,   2,  16, 128,  65,   0, 
++      0,   0,   5,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++      0,   0, 128,  63,   0,   0, 
++      0,   0,  50,   0,   0,  12, 
++    114,   0,  16,   0,   5,   0, 
++      0,   0, 246,  15,  16,   0, 
++      3,   0,   0,   0,  70,   2, 
++     16,   0,   5,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++      0,   0, 128,  63,   0,   0, 
++      0,   0,  55,   0,   0,   9, 
++    114,   0,  16,   0,   4,   0, 
++      0,   0,  70,   2,  16,   0, 
++      4,   0,   0,   0,  70,   2, 
++     16,   0,   3,   0,   0,   0, 
++     70,   2,  16,   0,   5,   0, 
++      0,   0,  51,   0,   0,  10, 
++    114,   0,  16,   0,   3,   0, 
++      0,   0,  70,   2,  16,   0, 
++      3,   0,   0,   0,   2,  64, 
++      0,   0,   0,   0, 128,  63, 
++      0,   0, 128,  63,   0,   0, 
++    128,  63,   0,   0,   0,   0, 
++      0,   0,   0,   8, 114,   0, 
++     16,   0,   3,   0,   0,   0, 
++     70,   2,  16, 128,  65,   0, 
++      0,   0,   3,   0,   0,   0, 
++     70,   2,  16,   0,   4,   0, 
++      0,   0,  52,   0,   0,  10, 
++    114,   0,  16,   0,   3,   0, 
++      0,   0,  70,   2,  16,   0, 
++      3,   0,   0,   0,   2,  64, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     50,   0,   0,  10,  34,   0, 
++     16,   0,   1,   0,   0,   0, 
++     42,   0,  16, 128,  65,   0, 
++      0,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0, 128,  63,  50,   0, 
++      0,   9, 114,   0,  16,   0, 
++      3,   0,   0,   0,  70,   2, 
++     16,   0,   3,   0,   0,   0, 
++     86,   5,  16,   0,   1,   0, 
++      0,   0, 150,   7,  16,   0, 
++      0,   0,   0,   0,  49,   0, 
++      0,  10, 114,   0,  16,   0, 
++      2,   0,   0,   0,   2,  64, 
++      0,   0,   0,   0, 128,  63, 
++      0,   0, 128,  63,   0,   0, 
++    128,  63,   0,   0,   0,   0, 
++    134,   1,  16,   0,   2,   0, 
++      0,   0,  60,   0,   0,   7, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      2,   0,   0,   0,  10,   0, 
++     16,   0,   2,   0,   0,   0, 
++     60,   0,   0,   7,  34,   0, 
++     16,   0,   1,   0,   0,   0, 
++     42,   0,  16,   0,   2,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,   1,   0, 
++      0,   7,  18,   0,  16,   0, 
++      2,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   1,   0, 
++      0,   0,  49,   0,   0,   7, 
++     66,   0,  16,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0,   0,  63,  58,   0, 
++     16,   0,   2,   0,   0,   0, 
++      1,   0,   0,   7,  34,   0, 
++     16,   0,   1,   0,   0,   0, 
++     42,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,   1,   0, 
++      0,   7,  34,   0,  16,   0, 
++      2,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   1,   0, 
++      0,   0,  29,   0,   0,   9, 
++     50,   0,  16,   0,   1,   0, 
++      0,   0,   6, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   2,   0,   0,   0, 
++    198,   0,  16,   0,   1,   0, 
++      0,   0,   1,   0,   0,  10, 
++     50,   0,  16,   0,   4,   0, 
++      0,   0,  22,   5,  16,   0, 
++      1,   0,   0,   0,   2,  64, 
++      0,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     18,   0,   0,   1,  54,   0, 
++      0,   5, 114,   0,  16,   0, 
++      3,   0,   0,   0, 150,   7, 
++     16,   0,   0,   0,   0,   0, 
++     54,   0,   0,   8,  50,   0, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  54,   0,   0,   8, 
++     50,   0,  16,   0,   4,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  21,   0, 
++      0,   1,  56,   0,   0,   9, 
++    114,   0,  16,   0,   1,   0, 
++      0,   0,  70,   2,  16,   0, 
++      3,   0,   0,   0,   6, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,  54,   0,   0,   5, 
++    130,   0,  16,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0, 128,  63, 164,   0, 
++      0,   7, 242, 224,  33,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  70,   5,   2,   0, 
++     70,  14,  16,   0,   1,   0, 
++      0,   0, 173,   0,   0,  10, 
++      0, 240,  17,   0,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,  64, 
++      0,   0,   1,   0,   0,   0, 
++     31,   0,   4,   3,  10,   0, 
++     16,   0,   2,   0,   0,   0, 
++    173,   0,   0,  10,   0, 240, 
++     17,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      1,   0,   0,   0,  21,   0, 
++      0,   1,  31,   0,   4,   3, 
++     26,   0,  16,   0,   2,   0, 
++      0,   0, 173,   0,   0,  10, 
++      0, 240,  17,   0,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      2,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,  64, 
++      0,   0,   1,   0,   0,   0, 
++     21,   0,   0,   1,  52,   0, 
++      0,   7, 130,   0,  16,   0, 
++      1,   0,   0,   0,  42,   0, 
++     16,   0,   3,   0,   0,   0, 
++     26,   0,  16,   0,   3,   0, 
++      0,   0,  52,   0,   0,   7, 
++    130,   0,  16,   0,   1,   0, 
++      0,   0,  58,   0,  16,   0, 
++      1,   0,   0,   0,  10,   0, 
++     16,   0,   3,   0,   0,   0, 
++     49,   0,   0,   7, 130,   0, 
++     16,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0, 197,  32, 
++    128,  63,  58,   0,  16,   0, 
++      1,   0,   0,   0,  31,   0, 
++      4,   3,  58,   0,  16,   0, 
++      1,   0,   0,   0, 173,   0, 
++      0,  10,   0, 240,  17,   0, 
++      0,   0,   0,   0,   2,  64, 
++      0,   0,   3,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   1,   0, 
++      0,   0,  21,   0,   0,   1, 
++     52,   0,   0,   7,  34,   0, 
++     16,   0,   1,   0,   0,   0, 
++     42,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,  52,   0, 
++      0,   7,  18,   0,  16,   0, 
++      1,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++     10,   0,  16,   0,   1,   0, 
++      0,   0,  56,   0,   0,   7, 
++     18,   0,  16,   0,   1,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0, 160,  66, 
++    176,   0,   0,  10,   0, 240, 
++     17,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   4,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,  52,   0, 
++      0,   7,  66,   0,  16,   0, 
++      0,   0,   0,   0,  58,   0, 
++     16,   0,   0,   0,   0,   0, 
++     42,   0,  16,   0,   0,   0, 
++      0,   0,  52,   0,   0,   7, 
++     34,   0,  16,   0,   0,   0, 
++      0,   0,  42,   0,  16,   0, 
++      0,   0,   0,   0,  26,   0, 
++     16,   0,   0,   0,   0,   0, 
++     56,   0,   0,   9,  34,   0, 
++     16,   0,   0,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,  10, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++     56,   0,   0,   7,  34,   0, 
++     16,   0,   0,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0, 160,  66, 176,   0, 
++      0,  10,   0, 240,  17,   0, 
++      0,   0,   0,   0,   2,  64, 
++      0,   0,   5,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,  31,   0,   4,   3, 
++     10,   0,  16,   0,   4,   0, 
++      0,   0, 173,   0,   0,  10, 
++      0, 240,  17,   0,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      6,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,  64, 
++      0,   0,   1,   0,   0,   0, 
++     21,   0,   0,   1,  31,   0, 
++      4,   3,  26,   0,  16,   0, 
++      4,   0,   0,   0, 173,   0, 
++      0,  10,   0, 240,  17,   0, 
++      0,   0,   0,   0,   2,  64, 
++      0,   0,   7,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   1,   0, 
++      0,   0,  21,   0,   0,   1, 
++     21,   0,   0,   1, 190,  24, 
++      0,   1, 167,   0,   0,   8, 
++     34,   0,  16,   0,   0,   0, 
++      0,   0,  10,  64,   2,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,   0,   6, 240,  17,   0, 
++      0,   0,   0,   0,  39,   0, 
++      0,   7,  66,   0,  16,   0, 
++      0,   0,   0,   0,  26,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   7, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  42,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     31,   0,   4,   3,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     32,   0,   0,   9,  82,   0, 
++     16,   0,   0,   0,   0,   0, 
++      6,  64,   2,   0,   2,  64, 
++      0,   0,   4,   0,   0,   0, 
++      0,   0,   0,   0,   5,   0, 
++      0,   0,   0,   0,   0,   0, 
++     60,   0,   0,   7,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++     42,   0,  16,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      0,   0,   0,   0,  31,   0, 
++      4,   3,  10,   0,  16,   0, 
++      0,   0,   0,   0,  41,   0, 
++      0,   6,  18,   0,  16,   0, 
++      0,   0,   0,   0,  10,  64, 
++      2,   0,   1,  64,   0,   0, 
++      2,   0,   0,   0, 188,   0, 
++      0,  10,  18,   0,  16,   0, 
++      1,   0,   0,   0,   0, 224, 
++     33,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,  18,   0,   0,   1, 
++     41,   0,   0,   6,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++     10,  64,   2,   0,   1,  64, 
++      0,   0,   2,   0,   0,   0, 
++    180,   0,   0,  10,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++      0, 224,  33,   0,   1,   0, 
++      0,   0,   1,   0,   0,   0, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,  21,   0, 
++      0,   1,  21,   0,   0,   1, 
++     62,   0,   0,   1,  83,  84, 
++     65,  84, 148,   0,   0,   0, 
++    121,   0,   0,   0,   6,   0, 
++      0,   0,   0,   0,   0,   0, 
++      2,   0,   0,   0,  49,   0, 
++      0,   0,   5,   0,   0,   0, 
++     14,   0,   0,   0,   3,   0, 
++      0,   0,  11,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      3,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   9,   0, 
++      0,   0,   1,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   2,   0, 
++      0,   0,  10,   0,   0,   0, 
++      1,   0,   0,   0
++};
+diff --git a/src/gpu/xenos/shaders/eden_hdr_compose.cs.hlsl b/src/gpu/xenos/shaders/eden_hdr_compose.cs.hlsl
+new file mode 100644
+index 0000000..48ebef1
+--- /dev/null
++++ b/src/gpu/xenos/shaders/eden_hdr_compose.cs.hlsl
+@@ -0,0 +1,80 @@
++// eden (HDR): composes the HDR output, see gpu/xenos/eden_hdr.h.
++// t2: the SDR image after the gamma ramp (the FXAA source texture, R16G16B16A16_UNORM).
++// t0: the final 8-bit frontbuffer (before the gamma ramp). t1: the FP16 shadow of fs_Merge3Weight.
++// u0: guest output, R16G16B16A16_FLOAT, written as scRGB (linear, 1.0 = 80 nits).
++// Below 1.0 the output is exactly the SDR image at paper white; above, the extra energy of the shadow is added with a
++// soft roll-off to the peak, only where the 8-bit image still equals saturate(shadow) (nothing drawn on top).
++// Compile: fxc /T cs_5_1 /E main /O3 /Vn kEdenHdrComposeCS /Fh bytecode/d3d12_5_1/eden_hdr_compose_cs.h
++cbuffer EdenHdrComposeConstants : register(b0) {
++  uint2 eden_out_size;
++  uint2 eden_shadow_size;
++  float eden_paper_scale;
++  float eden_peak_rel;
++  float eden_gamma;
++  uint eden_flags;
++  float eden_blend_lo;
++  float eden_blend_hi;
++  uint2 eden_pad;
++};
++Texture2D<float4> eden_final : register(t0);
++Texture2D<float4> eden_shadow : register(t1);
++Texture2D<float4> eden_sdr : register(t2);
++RWTexture2D<float4> eden_output : register(u0);
++RWByteAddressBuffer eden_stats : register(u1);
++
++groupshared uint eden_gs[8];
++
++float EdenRolloff(float x) {
++  float k = max(eden_peak_rel - 1.0, 1.0e-4);
++  return x <= 1.0 ? x : 1.0 + k * (1.0 - exp(-(x - 1.0) / k));
++}
++
++[numthreads(16, 8, 1)]
++void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
++  if (gi < 8) eden_gs[gi] = 0;
++  GroupMemoryBarrierWithGroupSync();
++  if (all(id.xy < eden_out_size)) {
++    float3 sdr = saturate(eden_sdr[id.xy].rgb);
++    float3 lin_sdr = pow(sdr, eden_gamma);
++    float3 lin = lin_sdr;
++    uint over = 0, to_sdr = 0, match = 0, match_swapped = 0;
++    if (eden_flags & 1) {
++      uint2 sid = min(id.xy, eden_shadow_size - 1);
++      float3 sh = max(eden_shadow[sid].rgb, 0.0);
++      if (eden_flags & 2) sh = sh.bgr;
++      float3 fin = eden_final[id.xy].rgb;
++      float3 dv = abs(saturate(sh) - fin);
++      float d = max(dv.r, max(dv.g, dv.b));
++      float3 dvs = abs(saturate(sh.bgr) - fin);
++      float ds = max(dvs.r, max(dvs.g, dvs.b));
++      float w = smoothstep(eden_blend_lo, eden_blend_hi, d);
++      float3 x = pow(sh, eden_gamma);
++      float3 hdr = float3(EdenRolloff(x.r), EdenRolloff(x.g), EdenRolloff(x.b));
++      lin = lin_sdr + max(hdr - min(x, 1.0), 0.0) * (1.0 - w);
++      over = any(sh > 1.0) ? 1 : 0;
++      to_sdr = (over != 0 && w > 0.5) ? 1 : 0;
++      match = (d <= eden_blend_lo) ? 1 : 0;
++      match_swapped = (ds <= eden_blend_lo) ? 1 : 0;
++    }
++    float3 o = lin * eden_paper_scale;
++    eden_output[id.xy] = float4(o, 1.0);
++    uint prev;
++    InterlockedAdd(eden_gs[0], 1, prev);
++    if (over != 0) InterlockedAdd(eden_gs[1], 1, prev);
++    if (to_sdr != 0) InterlockedAdd(eden_gs[2], 1, prev);
++    if (max(lin.r, max(lin.g, lin.b)) > 1.001) InterlockedAdd(eden_gs[3], 1, prev);
++    InterlockedMax(eden_gs[4], asuint(max(o.r, max(o.g, o.b)) * 80.0), prev);
++    InterlockedMax(eden_gs[5], asuint(max(lin_sdr.r, max(lin_sdr.g, lin_sdr.b)) * eden_paper_scale * 80.0), prev);
++    if (match != 0) InterlockedAdd(eden_gs[6], 1, prev);
++    if (match_swapped != 0) InterlockedAdd(eden_gs[7], 1, prev);
++  }
++  GroupMemoryBarrierWithGroupSync();
++  if (gi < 8 && eden_gs[gi] != 0) {
++    uint prev;
++    if (gi == 4 || gi == 5) {
++      eden_stats.InterlockedMax(gi * 4, eden_gs[gi], prev);
++    } else {
++      eden_stats.InterlockedAdd(gi * 4, eden_gs[gi], prev);
++    }
++  }
++}

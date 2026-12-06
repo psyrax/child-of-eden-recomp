@@ -35,10 +35,10 @@ Measured on the development machines (an x86_64 Linux PC with a Radeon RX 9070 X
 - **Matrix and Evolution have been completed by a person** on a ROG Ally (2026-12-03). The other four archives have
   not been played end to end by a person yet.
 - **Windows: runs on the developer's Windows PC** (NVIDIA GPU), with Vulkan or D3D12. It is built from the same
-  recompiled code and patches plus Windows-specific changes. Verified there: boot, and Evolution with the memexport
-  readback on at 60 fps without a crash (Vulkan, 2026-11-26). Limits: the Windows build scripts, the Windows-specific
-  changes and the launcher are **not in this repository yet** (the build instructions below are Linux only), there is
-  no Windows package, and it has had far less play time than the Linux build.
+  recompiled code and the same patch series (0009-0011 and the D3D12 part of HDR only touch the D3D12 backend).
+  Verified there: boot, and Evolution with the memexport readback on at 60 fps without a crash (Vulkan, 2026-11-26).
+  Limits: the Windows build scripts and the launcher are **not in this repository yet** (the build instructions below
+  are Linux only), there is no Windows package, and it has had far less play time than the Linux build.
 - Playtested on a ROG Ally. A fix for 30 fps drops on battery was verified there. Known issue: on battery the frame
   rate drops when the final boss of Evolution fills the screen; it is mostly a GPU limit (see `docs/DEVLOG.md`,
   2026-12-03). Patch 0008 cut the biggest cost there (from 53–54 to about 58 fps on an integrated Radeon 740M, 60 fps on
@@ -63,9 +63,9 @@ The full list, with the reason for each item, is in the [wiki](../../wiki/TODO).
 - [ ] Evolution final boss on a ROG Ally **on battery** with patch 0008.
 - [ ] The remaining GPU cost of the Evolution final boss (an FP16 post-process pass at 320 px, about 1.8 ms on the
       740M), if battery play still drops frames.
-- [ ] Windows: publish the build scripts, the Windows-specific runtime changes and the launcher; make a package.
-- [ ] HDR output (D3D12 and Vulkan prototypes exist, off by default and not in this repository yet): review on a real
-      HDR monitor, then publish.
+- [ ] Windows: publish the build scripts and the launcher; make a package.
+- [ ] HDR output (patches 0013-0016, off by default, `EDEN_HDR=1`): seen on a real HDR monitor on Windows; a launcher
+      option and more play time are missing.
 - [ ] Gyro aiming on the ROG Ally (InputPlumber exposes the controller without the sensor).
 - [ ] Find the cause of the single 26–60 ms stutter around second 169 of Matrix.
 - [ ] Review the settings-menu translations with native speakers.

@@ -1,0 +1,110 @@
+eden: HDR prototype, backend-independent part
+
+src/gpu/xenos/eden_hdr.h: settings (EDEN_HDR, EDEN_HDR_PAPER_WHITE default 140, EDEN_HDR_PEAK default the display's
+peak, EDEN_HDR_SWAP_RB), the hashes of fs_Merge3Weight and its variants (the last full-resolution pass of Child of
+Eden, which writes an 8-bit RT and clips the FP16 scene), the constants and statistics layout of the compose pass, and
+the roll-off curve. Header only; used by 0014 (D3D12). A Vulkan port uses the same header.
+Apply after 0012.
+
+diff --git a/src/gpu/xenos/eden_hdr.h b/src/gpu/xenos/eden_hdr.h
+new file mode 100644
+index 0000000..be723db
+--- /dev/null
++++ b/src/gpu/xenos/eden_hdr.h
+@@ -0,0 +1,96 @@
++/**
++ * eden (HDR): prototype HDR output for Child of Eden. Backend-independent part.
++ *
++ * Child of Eden lights its scene in a float render target (7e3, resolved to FP16, values up to ~31.9), but the last
++ * full-resolution pass, fs_Merge3Weight (scene x1 + bloom x0.5 + bloom x4), writes an 8-bit RT, which clips to 0..1.
++ * With EDEN_HDR=1 the backend repeats that draw, unchanged, into a host-only FP16 "shadow" texture (the guest keeps
++ * seeing exactly the same EDRAM, resolves and memory), and when presenting composes the shadow over the SDR image
++ * wherever nothing was drawn on top of the merge (UI, overlays), with a soft roll-off to the display peak.
++ * Without EDEN_HDR nothing of this runs: no shadow, no extra pipeline, no change of presenter or swap chain format.
++ *
++ * Variables: EDEN_HDR=1; EDEN_HDR_PAPER_WHITE=<nits> (SDR white, default 140); EDEN_HDR_PEAK=<nits> (default: the
++ * peak the display reports); EDEN_HDR_SWAP_RB=1 (swap red and blue of the shadow, diagnostic).
++ */
++#pragma once
++
++#include <cmath>
++#include <cstdlib>
++
++#include <rex/types.h>
++
++namespace rex::gpu::eden_hdr {
++
++struct Settings {
++  bool enabled = false;
++  f32 paper_white_nits = 140.0f;
++  f32 peak_nits = 0.0f;  // 0: the peak reported by the display.
++  bool swap_rb = false;
++};
++
++inline const Settings& Get() {
++  static const Settings settings = [] {
++    Settings s;
++    auto env = [](const char* name) -> const char* {
++      const char* value = std::getenv(name);
++      return (value && *value) ? value : nullptr;
++    };
++    if (const char* v = env("EDEN_HDR")) s.enabled = *v == '1';
++    if (const char* v = env("EDEN_HDR_PAPER_WHITE")) s.paper_white_nits = std::strtof(v, nullptr);
++    if (const char* v = env("EDEN_HDR_PEAK")) s.peak_nits = std::strtof(v, nullptr);
++    if (const char* v = env("EDEN_HDR_SWAP_RB")) s.swap_rb = *v == '1';
++    if (!(s.paper_white_nits > 0.0f)) s.paper_white_nits = 140.0f;
++    if (!(s.peak_nits >= 0.0f)) s.peak_nits = 0.0f;
++    return s;
++  }();
++  return settings;
++}
++
++inline bool Enabled() { return Get().enabled; }
++
++/**
++ * fs_Merge3Weight and its variants in shader.bin (offsets of the source text): @9594144 (seen in game),
++ * _DOF @9618640, _AA @9643520, _AA_Test @9668560. Hashes are XXH3-64 of the microcode, as rexglue computes them.
++ */
++inline bool IsFinalMergePixelShader(u64 ucode_hash) {
++  return ucode_hash == 0x7B831B78BBE2138Full || ucode_hash == 0xCDC423E71B084A59ull ||
++         ucode_hash == 0xC3B31B793403851Full || ucode_hash == 0x6677A4C62A2AFFEBull;
++}
++
++/** Constants of the compose pass; must match shaders/eden_hdr_compose.cs.hlsl. */
++struct ComposeConstants {
++  u32 out_size[2];
++  u32 shadow_size[2];
++  f32 paper_scale;  // Paper white / 80 (scRGB 1.0 = 80 nits).
++  f32 peak_rel;     // Peak / paper white.
++  f32 gamma;        // Display gamma of the guest output (2.2).
++  u32 flags;        // kFlag*.
++  f32 blend_lo;     // Max channel difference between the 8-bit image and saturate(shadow) still taken as HDR...
++  f32 blend_hi;     // ...and from which it is SDR (something was drawn on top); smooth in between.
++  u32 pad[2];
++};
++static_assert(sizeof(ComposeConstants) == 12 * 4);
++constexpr u32 kFlagShadowValid = 1u << 0;
++constexpr u32 kFlagSwapRB = 1u << 1;
++
++/** u32 slots written by the compose pass for each frame. */
++enum StatSlot : u32 {
++  kStatPixels,          // Output pixels.
++  kStatShadowOver1,     // Pixels where the shadow has a channel > 1.
++  kStatOver1ToSDR,      // Of those, taken from the SDR image (something drawn on top).
++  kStatOutAbovePaper,   // Output pixels brighter than paper white.
++  kStatMaxNits,         // Max output, nits (f32 bits).
++  kStatMaxNitsSDR,      // Max of the SDR path alone, nits (f32 bits).
++  kStatMatch,           // Pixels where the 8-bit image equals saturate(shadow).
++  kStatMatchSwappedRB,  // The same with red and blue of the shadow swapped (diagnostic).
++  kStatCount,
++};
++
++/** Soft roll-off above paper white (same curve as the shader); x and the result are relative to paper white. */
++inline f32 Rolloff(f32 x, f32 peak_rel) {
++  if (x <= 1.0f) return x;
++  f32 k = peak_rel - 1.0f;
++  if (k <= 0.0f) return 1.0f;
++  return 1.0f + k * (1.0f - std::exp(-(x - 1.0f) / k));
++}
++
++}  // namespace rex::gpu::eden_hdr

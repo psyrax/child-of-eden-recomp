@@ -16,6 +16,15 @@ guards, the video file-read fix, and the D3D wait sleep with its defaults).
 | `EDEN_SKIP_WARNINGS` | off | `1`: skips the three warning screens of the boot (health x2 and autosave, about 15 s); logos, opening movie and title are untouched. `diag`: skips nothing and prints every state change of the boot sequence with its time. |
 | `EDEN_READBACK_LEVELS` | `evolution` | Comma separated stages where `gpu.xenos.readback_memexport` is turned on when they load; every other stage turns it off. Evolution needs it (the whale's projectiles), and in Beauty, Journey and Hope the late copy eventually crashes the game. `all` or `none`: leave the setting as given on the command line. Each change prints `[eden] stage '<name>': memexport readback ON/off`. |
 | `EDEN_MEMEXPORT_BATCH` | on | Runtime patch 0008. `0`: issue one memexport readback copy per export, as before the patch, instead of one batched copy per destination buffer. Only for comparing; with `0` a crash in Evolution (`sub_82DEA568`) was seen once. |
+| `EDEN_HDR` | off | Patches 0013-0016. `1`: HDR output (scRGB) on D3D12 or Vulkan. Without it nothing of the HDR code runs. On Vulkan, a surface without scRGB gives one warning and the usual SDR picture. |
+| `EDEN_HDR_PAPER_WHITE` | `140` | With `EDEN_HDR=1`: brightness in nits of SDR white (menus, UI). |
+| `EDEN_HDR_PEAK` | display peak | With `EDEN_HDR=1`: peak brightness in nits for the roll-off curve. D3D12 asks the display; Vulkan cannot, and uses `1000` when it is not set. |
+| `EDEN_HDR_MEASURE` | off | Vulkan, with `EDEN_HDR=1`: runs the shadow, compose and statistics but keeps the SDR presentation, to measure on a display without HDR. |
+| `EDEN_HDR_LOG_EVERY` | `600` | With `EDEN_HDR=1`: frames between two `eden hdr stats` lines. |
+| `EDEN_HDR_SWAP_RB` | off | Diagnostic: swaps red and blue of the HDR shadow. |
+| `EDEN_RT_FORMATS` | off | Patch 0012. `1`: logs once every new combination of render target format, resolve and pixel shader hash. |
+| `EDEN_PS_SEQ_EVERY` | off | Patch 0012. `<N>`: logs the order of passes and resolves of one frame every N frames. |
+| `EDEN_HDR_DUMP` | off | Patch 0012. `<dir>` (with `EDEN_PS_SEQ_EVERY`): dumps the big resolves of the traced frames to that folder. |
 | `EDEN_WAIT_SLEEP_US` | `200` | Microseconds each iteration of the game's D3D command-ring wait loop (`sub_82E5DF40`) sleeps once the spin phase is over. `0` keeps the game's original busy spin. |
 | `EDEN_WAIT_SPIN_US` | `50` | Microseconds a D3D wait keeps spinning (original behavior) before it starts sleeping. |
 | `EDEN_STUTTER_DIAG` | off | `<ms>`: for every frame longer than `<ms>` prints one `[eden] stutter` line splitting the frame into game work, swap time and time spent waiting for the GPU, with a monotonic timestamp (`mono=`). Only the thread that calls swap is counted. |

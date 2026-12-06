@@ -1,0 +1,128 @@
+eden: stutter diagnostics for the D3D12 backend (same output as the Vulkan part of 0004)
+
+Logs every frame much longer than the average, with the pipelines compiled meanwhile, and a summary per minute:
+"diag: last minute: X fps, worst frame Y ms, stutters N, pipelines P (d3d12)". The upload counters of the Vulkan
+version (EDEN_SUBIDA_DIAG) are not measured here. Touches only src/gpu/xenos/d3d12/, so other backends and the Linux
+build do not change. Apply after 0001-0006.
+
+Verified on Windows 11 / RTX 4080 (build win-work, D3D12, Passion): the per-minute lines and the per-stutter lines
+appear as expected.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 4dd76dd..6e8e535 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -9,7 +9,9 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
+ #include <bit>
++#include <chrono>
+ #include <algorithm>
+ #include <cstdarg>
+ #include <cstring>
+@@ -1789,11 +1791,61 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
+   gamma_ramp_pwl_up_to_date_ = false;
+ }
+ 
++// eden: stutter diagnostics, always on and cheap. Same output as the Vulkan backend (patch 0004) so the logs of
++// both backends compare line by line: every frame much longer than the average (with how many pipelines were
++// compiled meanwhile) and a summary per minute. Line cap per session. The upload counters of the Vulkan version are
++// not measured here.
++extern std::atomic<unsigned long long> eden_diag_pipelines;
++extern std::atomic<unsigned long long> eden_diag_pipelines_us;
++namespace {
++void EdenDiagFrame() {
++  using Clock = std::chrono::steady_clock;
++  static Clock::time_point before = Clock::now(), minute = before;
++  static double avg_ms = 16.7, worst_ms = 0.0, sum_ms = 0.0;
++  static unsigned long long pl_before = 0, us_before = 0, pl_minute = 0;
++  static unsigned frames = 0, stutters = 0, lines = 0, total = 0;
++  const Clock::time_point now = Clock::now();
++  const double ms = std::chrono::duration<double, std::milli>(now - before).count();
++  before = now;
++  const unsigned long long pl = eden_diag_pipelines.load(std::memory_order_relaxed);
++  const unsigned long long us = eden_diag_pipelines_us.load(std::memory_order_relaxed);
++  ++total;
++  if (total > 120 && ms < 2000.0) {
++    if (ms > 25.0 && ms > 1.6 * avg_ms) {
++      ++stutters;
++      if (lines < 1500) {
++        ++lines;
++        REXGPU_WARN("diag: stutter of {:.0f} ms (avg {:.1f}); pipelines compiled meanwhile: {} ({:.0f} ms)", ms,
++                    avg_ms, pl - pl_before, (us - us_before) / 1000.0);
++      }
++    } else {
++      avg_ms += 0.02 * (ms - avg_ms);
++    }
++    ++frames;
++    sum_ms += ms;
++    if (ms > worst_ms) worst_ms = ms;
++  }
++  pl_before = pl;
++  us_before = us;
++  if (now - minute >= std::chrono::seconds(60)) {
++    if (frames) {
++      REXGPU_INFO("diag: last minute: {:.1f} fps, worst frame {:.0f} ms, stutters {}, pipelines {} (d3d12)",
++                  1000.0 * frames / sum_ms, worst_ms, stutters, pl - pl_minute);
++    }
++    minute = now;
++    pl_minute = pl;
++    frames = stutters = 0;
++    worst_ms = sum_ms = 0.0;
++  }
++}
++}  // namespace
++
+ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
+                                       u32 frontbuffer_height) {
+   REX_PROFILE_SCOPE("gpu");
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
++  EdenDiagFrame();
+ 
+   if (!graphics_system_)
+     return;
+diff --git a/src/gpu/xenos/d3d12/pipeline_cache.cpp b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+index c65641d..7630bd9 100644
+--- a/src/gpu/xenos/d3d12/pipeline_cache.cpp
++++ b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
+@@ -56,6 +57,11 @@
+ 
+ namespace rex::gpu::d3d12 {
+ 
++// eden: counters for the stutter diagnostics (pipelines created and microseconds spent), read once per frame by
++// D3D12CommandProcessor::IssueSwap. Pipelines are created on the creation threads too, hence the atomics.
++std::atomic<unsigned long long> eden_diag_pipelines{0};
++std::atomic<unsigned long long> eden_diag_pipelines_us{0};
++
+ namespace shaders {
+ #include "../shaders/bytecode/d3d12_5_1/adaptive_quad_hs.h"
+ #include "../shaders/bytecode/d3d12_5_1/adaptive_triangle_hs.h"
+@@ -2686,7 +2692,16 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
+ 
+   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+   ID3D12PipelineState* state;
+-  if (FAILED(device->CreateGraphicsPipelineState(&state_desc, IID_PPV_ARGS(&state)))) {
++  const auto eden_diag_start = std::chrono::steady_clock::now();
++  const HRESULT eden_create_result = device->CreateGraphicsPipelineState(&state_desc, IID_PPV_ARGS(&state));
++  // eden: stutter diagnostics (IssueSwap reads it).
++  eden_diag_pipelines.fetch_add(1, std::memory_order_relaxed);
++  eden_diag_pipelines_us.fetch_add(
++      static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                           std::chrono::steady_clock::now() - eden_diag_start)
++                           .count()),
++      std::memory_order_relaxed);
++  if (FAILED(eden_create_result)) {
+     if (runtime_description.pixel_shader != nullptr) {
+       REXGPU_ERROR("Failed to create graphics pipeline with VS {:016X}, PS {:016X}",
+                    runtime_description.vertex_shader->GetShader().GetUcodeDataHash(),

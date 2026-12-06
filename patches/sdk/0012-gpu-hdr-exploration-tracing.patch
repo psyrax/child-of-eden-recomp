@@ -1,0 +1,263 @@
+eden: tracing tools for the HDR exploration: render target formats, pixel shader per pass, frame sequence, resolve dumps
+
+All off by default; only log/dump when the variables are set:
+- EDEN_RT_FORMATS=1: logs once every new combination of color render target format/width/MSAA, resolve source and
+  destination format, and pixel shader ucode hash -> color render target ("eden rt:", "eden ps:"). The hash is the same
+  XXH3-64 rexglue uses, so it can be crossed with the compiled entries of the game's shader.bin.
+- EDEN_PS_SEQ_EVERY=N: one frame every N swaps, logs the order of passes (shader -> RT) and resolves ("eden seq fN:").
+- EDEN_HDR_DUMP=<dir> (with EDEN_PS_SEQ_EVERY, D3D12): in those frames reads back the large resolves synchronously and
+  writes their raw bytes (guest tiled layout) to <dir>, and logs the constants of fs_Merge3Weight ("eden hdr fN:").
+Touches the common render target cache and draw state, and the D3D12 command processor (swap counter, hash before
+RenderTargetCache::Update, resolve dump). Apply after 0011.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index bd51265..ed8627f 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -10,6 +10,10 @@
+  */
+ 
+ #include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <format>
++#include <string>
+ #include <bit>
+ #include <chrono>
+ #include <algorithm>
+@@ -40,6 +44,21 @@
+ 
+ #define REXGPU_FINE_GRAINED_DRAW_SCOPES 1
+ 
++namespace rex::gpu {
++extern std::atomic<u64> eden_trace_ps_hash;
++extern std::atomic<u64> eden_trace_swap;
++bool EdenTraceSeqFrame();
++}  // namespace rex::gpu
++
++namespace {
++// eden (HDR): EDEN_HDR_DUMP=<dir> (with EDEN_PS_SEQ_EVERY) dumps the big resolves of the traced frames.
++const char* EdenHdrDumpDir() {
++  static const char* dir = std::getenv("EDEN_HDR_DUMP");
++  return (dir && *dir) ? dir : nullptr;
++}
++bool eden_hdr_dump_this_copy = false;
++}  // namespace
++
+ namespace rex::gpu::d3d12 {
+ 
+ namespace shaders {
+@@ -1873,6 +1892,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+   EdenDiagFrame();
++  eden_trace_swap.fetch_add(1, std::memory_order_relaxed);
+ 
+   if (!graphics_system_)
+     return;
+@@ -2315,6 +2335,15 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   u32 normalized_color_mask =
+       pixel_shader ? draw_state::GetNormalizedColorMask(regs, pixel_shader->GetWritesColorTargets())
+                    : 0;
++  eden_trace_ps_hash.store(pixel_shader ? pixel_shader->GetUcodeDataHash() : 0, std::memory_order_relaxed);
++  if (pixel_shader && pixel_shader->GetUcodeDataHash() == 0x7B831B78BBE2138Full && EdenTraceSeqFrame()) {
++    // fs_Merge3Weight: c0.xyz are the weights of its three textures.
++    const u32* c = &regs[std::to_underlying(xenos::Register::SHADER_CONSTANT_256_X)];
++    f32 f[8];
++    std::memcpy(f, c, sizeof(f));
++    REXGPU_INFO("eden hdr f{}: Merge3Weight c0 {} {} {} {} c1 {} {} {} {}",
++                eden_trace_swap.load(std::memory_order_relaxed), f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
++  }
+   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                     normalized_color_mask, *vertex_shader)) {
+     return false;
+@@ -2849,7 +2878,8 @@ bool D3D12CommandProcessor::IssueCopy() {
+   }
+   ReadbackResolveMode readback_mode =
+       GetReadbackResolveMode(GetD3D12Settings().readback_resolve.Get());
+-  if (readback_mode == ReadbackResolveMode::kDisabled) {
++  eden_hdr_dump_this_copy = EdenHdrDumpDir() && EdenTraceSeqFrame();
++  if (readback_mode == ReadbackResolveMode::kDisabled && !eden_hdr_dump_this_copy) {
+     u32 written_address, written_length;
+     return render_target_cache_->Resolve(physical_memory_, *shared_memory_, *texture_cache_,
+                                          written_address, written_length);
+@@ -3070,6 +3100,22 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
+     if (destination) {
+       std::memcpy(destination, static_cast<u8*>(rb.mapped_data[read_index]), written_length);
+     }
++    if (eden_hdr_dump_this_copy && written_length >= (1u << 20)) {
++      xenos::reg::RB_COPY_DEST_INFO eden_info = register_file_->Get<xenos::reg::RB_COPY_DEST_INFO>();
++      static u32 eden_dump_index = 0;
++      const std::string eden_path = std::string(EdenHdrDumpDir()) + "/f" +
++                                    std::to_string(eden_trace_swap.load(std::memory_order_relaxed)) + "_" +
++                                    std::to_string(eden_dump_index++) + "_fmt" +
++                                    std::to_string(u32(eden_info.copy_dest_format)) + "_end" +
++                                    std::to_string(u32(eden_info.copy_dest_endian)) + "_" +
++                                    std::format("{:08X}", written_address) + "_" + std::to_string(written_length) +
++                                    ".raw";
++      if (FILE* eden_file = std::fopen(eden_path.c_str(), "wb")) {
++        std::fwrite(rb.mapped_data[read_index], 1, written_length, eden_file);
++        std::fclose(eden_file);
++        REXGPU_INFO("eden hdr: dumped {}", eden_path);
++      }
++    }
+   }
+ 
+   rb.current_index = 1 - rb.current_index;
+diff --git a/src/gpu/xenos/draw_state.cpp b/src/gpu/xenos/draw_state.cpp
+index b72912d..3c295b7 100644
+--- a/src/gpu/xenos/draw_state.cpp
++++ b/src/gpu/xenos/draw_state.cpp
+@@ -9,8 +9,13 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
++#include <mutex>
++#include <set>
++#include <tuple>
+ 
+ #include <rex/assert.h>
+ #include "gpu/xenos/pipeline/texture/cache.h"
+@@ -27,6 +32,11 @@
+ #include <rex/memory.h>
+ #include "gpu/xenos/host/fixed_point.h"
+ 
++namespace rex::gpu {
++extern std::atomic<u64> eden_trace_swap;
++bool EdenTraceSeqFrame();
++}  // namespace rex::gpu
++
+ namespace rex::gpu::draw_state {
+ 
+ bool IsRasterizationPotentiallyDone(const xenos::RegisterFile& regs, bool primitive_polygonal) {
+@@ -764,6 +774,41 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+   info_out.rb_color_clear = regs[std::to_underlying(xenos::Register::RB_COLOR_CLEAR)];
+   info_out.rb_color_clear_lo = regs[std::to_underlying(xenos::Register::RB_COLOR_CLEAR_LO)];
+ 
++  // eden (HDR exploration): EDEN_RT_FORMATS=1 logs once every new combination of resolve source
++  // (EDRAM format), destination texture format, exponent bias and size. It tells whether the scene and the post-process
++  // chain keep values above 1 (float EDRAM formats) or are clamped when written (8-bit formats).
++  {
++    static const bool eden_rt_formats = [] {
++      const char* e = std::getenv("EDEN_RT_FORMATS");
++      return e && *e == '1';
++    }();
++    if (eden_rt_formats) {
++      static std::mutex eden_mutex;
++      static std::set<std::tuple<u32, u32, u32, i32, u32, u32>> eden_seen;
++      const u32 eden_src = is_depth ? depth_edram_info.format : color_edram_info.format;
++      std::lock_guard<std::mutex> eden_lock(eden_mutex);
++      if (eden_seen.emplace(u32(is_depth), eden_src, u32(dest_format), exp_bias, x1 - x0, y1 - y0).second) {
++        REXGPU_INFO("eden rt: resolve {} {} -> {} exp_bias {} {}x{}", is_depth ? "depth" : "color",
++                    is_depth ? xenos::GetDepthRenderTargetFormatName(
++                                   static_cast<xenos::DepthRenderTargetFormat>(eden_src))
++                             : xenos::GetColorRenderTargetFormatName(
++                                   static_cast<xenos::ColorRenderTargetFormat>(eden_src)),
++                    dest_format_info.name, exp_bias, x1 - x0, y1 - y0);
++      }
++    }
++    if (EdenTraceSeqFrame()) {
++      const u32 eden_src = is_depth ? depth_edram_info.format : color_edram_info.format;
++      REXGPU_INFO("eden seq f{}: resolve {} {} -> {} exp_bias {} {}x{} edram {} -> {:08X}",
++                  eden_trace_swap.load(std::memory_order_relaxed), is_depth ? "depth" : "color",
++                  is_depth ? xenos::GetDepthRenderTargetFormatName(
++                                 static_cast<xenos::DepthRenderTargetFormat>(eden_src))
++                           : xenos::GetColorRenderTargetFormatName(
++                                 static_cast<xenos::ColorRenderTargetFormat>(eden_src)),
++                  dest_format_info.name, exp_bias, x1 - x0, y1 - y0,
++                  u32(is_depth ? depth_edram_info.base_tiles : color_edram_info.base_tiles), rb_copy_dest_base);
++    }
++  }
++
+   REXGPU_TRACE(
+       "Resolve {},{} <= x,y < {},{}, {} -> {} at 0x{:08X} (potentially "
+       "modified memory range 0x{:08X} to 0x{:08X})",
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.cpp b/src/gpu/xenos/pipeline/render_target/cache.cpp
+index 4f14f18..6422e07 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.cpp
++++ b/src/gpu/xenos/pipeline/render_target/cache.cpp
+@@ -10,8 +10,12 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
++#include <mutex>
++#include <set>
+ #include <iterator>
+ #include <tuple>
+ #include <unordered_set>
+@@ -29,6 +33,19 @@
+ 
+ namespace rex::gpu {
+ 
++// eden (HDR exploration): pixel shader trace. The command processor stores the current pixel shader
++// ucode hash before RenderTargetCache::Update and counts swaps; EDEN_RT_FORMATS=1 logs every new combination of pixel
++// shader and color render target, EDEN_PS_SEQ_EVERY=N logs the order of passes (and resolves) of one frame every N.
++std::atomic<u64> eden_trace_ps_hash{0};
++std::atomic<u64> eden_trace_swap{0};
++bool EdenTraceSeqFrame() {
++  static const u64 every = [] {
++    const char* e = std::getenv("EDEN_PS_SEQ_EVERY");
++    return e ? static_cast<u64>(std::strtoull(e, nullptr, 10)) : u64(0);
++  }();
++  return every && (eden_trace_swap.load(std::memory_order_relaxed) % every) == 0;
++}
++
+ void RenderTargetCache::GetPSIColorClampsAndKeepMasks(xenos::ColorRenderTargetFormat format,
+                                                       u32 write_mask, f32& clamp_rgb_low,
+                                                       f32& clamp_alpha_low, f32& clamp_rgb_high,
+@@ -518,6 +535,47 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+     rt_key.msaa_samples = msaa_samples;
+     rt_key.is_depth = rt_bit_index == 0;
+     rt_key.resource_format = resource_formats[rt_bit_index];
++    {
++      // eden (HDR exploration): EDEN_RT_FORMATS=1 logs once every new combination of color render
++      // target format, width and MSAA that the title draws to.
++      static const bool eden_rt_formats = [] {
++        const char* e = std::getenv("EDEN_RT_FORMATS");
++        return e && *e == '1';
++      }();
++      if (eden_rt_formats && !rt_key.is_depth) {
++        static std::mutex eden_mutex;
++        static std::set<std::tuple<u32, u32, u32>> eden_seen;
++        std::lock_guard<std::mutex> eden_lock(eden_mutex);
++        if (eden_seen.emplace(u32(rt_key.resource_format), u32(rt_key.GetWidth()), u32(rt_key.msaa_samples)).second) {
++          REXGPU_INFO("eden rt: draw to {} width {} msaa {}x", rt_key.GetFormatName(), rt_key.GetWidth(),
++                      1u << u32(rt_key.msaa_samples));
++        }
++        const u64 eden_ps = eden_trace_ps_hash.load(std::memory_order_relaxed);
++        static std::set<std::tuple<u64, u32, u32, u32, u32>> eden_ps_seen;
++        if (eden_ps_seen.emplace(eden_ps, rt_bit_index - 1, u32(rt_key.resource_format), u32(rt_key.GetWidth()),
++                                 u32(rt_key.msaa_samples)).second) {
++          REXGPU_INFO("eden ps: {:016X} -> rt{} {} width {} msaa {}x", eden_ps, rt_bit_index - 1,
++                      rt_key.GetFormatName(), rt_key.GetWidth(), 1u << u32(rt_key.msaa_samples));
++        }
++      }
++      if (!rt_key.is_depth && EdenTraceSeqFrame()) {
++        // Consecutive draws with the same shader and target collapse into one line.
++        static std::mutex eden_seq_mutex;
++        static std::tuple<u64, u64, u32, u32, u32, u32> eden_seq_last{};
++        const u64 eden_frame = eden_trace_swap.load(std::memory_order_relaxed);
++        const u64 eden_ps = eden_trace_ps_hash.load(std::memory_order_relaxed);
++        std::tuple<u64, u64, u32, u32, u32, u32> eden_seq_key{eden_frame, eden_ps, rt_bit_index - 1,
++                                                              u32(rt_key.resource_format),
++                                                              u32(rt_key.GetWidth()), u32(rt_key.msaa_samples)};
++        std::lock_guard<std::mutex> eden_lock(eden_seq_mutex);
++        if (eden_seq_key != eden_seq_last) {
++          eden_seq_last = eden_seq_key;
++          REXGPU_INFO("eden seq f{}: ps {:016X} -> rt{} {} width {} msaa {}x edram {}", eden_frame, eden_ps,
++                      rt_bit_index - 1, rt_key.GetFormatName(), rt_key.GetWidth(), 1u << u32(rt_key.msaa_samples),
++                      rt_base);
++        }
++      }
++    }
+     if (!interlock_barrier_only) {
+       RenderTarget* render_target = GetOrCreateRenderTarget(rt_key);
+       if (!render_target) {

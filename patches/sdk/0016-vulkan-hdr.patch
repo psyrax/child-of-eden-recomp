@@ -1,0 +1,1537 @@
+eden: HDR prototype, Vulkan backend: shadow of the final merge and of the draws over it, compose, scRGB swap chain
+
+Port of 0014 + 0015 (D3D12) to Vulkan. Only with EDEN_HDR=1; without it nothing of this runs (no shadow image, no extra
+pipeline, presenter and swap chain formats unchanged, VK_EXT_swapchain_colorspace not requested). D3D12 is not touched.
+- Common (src/gpu/xenos/eden_hdr.h): EDEN_HDR_MEASURE, the output state the presenter decides (g_output_state: scRGB or
+  SDR) and the compose flags kFlagOutputSDR / kFlagFinalSwapRB. Additions only; D3D12 does not use them.
+- Shadow (VulkanCommandProcessor::IssueDraw): fs_Merge3Weight and every later draw into the same render target, up to
+  its color resolve, is issued again just BEFORE the original one into a host-only R16G16B16A16_SFLOAT image of the size
+  of the host render target, in its own dynamic rendering pass: the shadow as color attachment and the guest depth /
+  stencil buffer loaded and stored, with a pipeline variant whose only differences are RT0 = k_16_16_16_16_FLOAT,
+  z_write off and every stencil op = keep. Then the pass of the render target cache is entered again and the guest
+  pipeline rebound. Needs VK_KHR_dynamic_rendering (gpu.vulkan dynamic_rendering, the default); with classic render
+  passes there is no shadow. Draws with memexport are not shadowed. The chain ends in IssueCopy with the notification
+  of draw_state (common, from 0015). VulkanRenderTargetCache::EdenGetLastUpdateColor0 is a read-only accessor.
+- Compose (IssueSwap): the gamma ramp is applied into the FXAA source image (FP16; FXAA is turned off with a warning),
+  then shaders/eden_hdr_compose.cs.glsl (same math and statistics slots as eden_hdr_compose.cs.hlsl) writes the FP16
+  guest output: scRGB when the swap chain is scRGB, the SDR image untouched otherwise. Same "eden hdr stats" line as
+  D3D12, read back without stalling (one slot per frame in flight), every EDEN_HDR_LOG_EVERY frames (600).
+  The SPIR-V header is generated with shaders/eden_hdr_spirv.sh (glslangValidator -V, spirv-opt -O, spirv-val).
+- Presenter: GetGuestOutputFormat() replaces kGuestOutputFormat (R16G16B16A16_SFLOAT with EDEN_HDR). The swap chain
+  takes R16G16B16A16_SFLOAT + VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT when the surface offers it (on Windows: HDR turned
+  on in the display settings). If it does not: one warning listing the non-sRGB formats it does offer, no shadow, and
+  the usual SDR picture. EDEN_HDR_MEASURE=1 (with EDEN_HDR=1) keeps the SDR presentation on purpose but still runs the
+  shadow, the compose pass and the statistics, to measure where there is no HDR surface.
+- Peak: EDEN_HDR_PEAK, else 1000 nits. Vulkan has no query for the peak of the display and VK_EXT_hdr_metadata goes
+  the other way (the application informs); no metadata is sent.
+Measured on Linux (RX 9070 XT, RADV, gamescope headless with --hdr-enabled --hdr-debug-force-support, bot, 300 s each,
+30 intervals of game), private tree: pixels with shadow > 1 that fall back to SDR, weighted: Evolution 11.2 %, Matrix
+5.8 %, Beauty 4.5 % (D3D12 with 0015: 10.2 / 8.9 / 4.7); 8-bit == saturate(shadow): 98.3 / 97.6 / 98.1 %; 60 fps with
+and without the variable, no crash. Not verified: the picture on an HDR display, Windows, NVIDIA.
+Apply after 0015.
+
+diff --git a/src/gpu/xenos/eden_hdr.h b/src/gpu/xenos/eden_hdr.h
+index 8f87bb7..aae7caf 100644
+--- a/src/gpu/xenos/eden_hdr.h
++++ b/src/gpu/xenos/eden_hdr.h
+@@ -12,6 +12,10 @@
+  *
+  * Variables: EDEN_HDR=1; EDEN_HDR_PAPER_WHITE=<nits> (SDR white, default 140); EDEN_HDR_PEAK=<nits> (default: the
+  * peak the display reports); EDEN_HDR_SWAP_RB=1 (swap red and blue of the shadow, diagnostic).
++ * Vulkan: the swap chain is scRGB (R16G16B16A16_SFLOAT + EXTENDED_SRGB_LINEAR) only when the
++ * surface offers it; otherwise one warning and the usual SDR picture, with no shadow. EDEN_HDR_MEASURE=1 (with
++ * EDEN_HDR=1) keeps the SDR presentation on purpose but still runs the shadow, the compose pass and the statistics,
++ * to measure on a surface without HDR. Vulkan cannot ask the display for its peak: EDEN_HDR_PEAK or 1000 nits.
+  */
+ #pragma once
+ 
+@@ -28,6 +32,7 @@ struct Settings {
+   f32 paper_white_nits = 140.0f;
+   f32 peak_nits = 0.0f;  // 0: the peak reported by the display.
+   bool swap_rb = false;
++  bool measure = false;  // Vulkan: SDR presentation, shadow + compose + statistics anyway.
+ };
+ 
+ inline const Settings& Get() {
+@@ -41,6 +46,7 @@ inline const Settings& Get() {
+     if (const char* v = env("EDEN_HDR_PAPER_WHITE")) s.paper_white_nits = std::strtof(v, nullptr);
+     if (const char* v = env("EDEN_HDR_PEAK")) s.peak_nits = std::strtof(v, nullptr);
+     if (const char* v = env("EDEN_HDR_SWAP_RB")) s.swap_rb = *v == '1';
++    if (const char* v = env("EDEN_HDR_MEASURE")) s.measure = *v == '1';
+     if (!(s.paper_white_nits > 0.0f)) s.paper_white_nits = 140.0f;
+     if (!(s.peak_nits >= 0.0f)) s.peak_nits = 0.0f;
+     return s;
+@@ -50,6 +56,15 @@ inline const Settings& Get() {
+ 
+ inline bool Enabled() { return Get().enabled; }
+ 
++/**
++ * Vulkan: what the presenter got for the swap chain. The command processor draws the shadow only with kOutputScRGB
++ * (or EDEN_HDR_MEASURE), and the compose pass writes scRGB only with kOutputScRGB; otherwise the SDR image.
++ */
++enum OutputState : u32 { kOutputUnknown, kOutputScRGB, kOutputSDR };
++inline std::atomic<u32> g_output_state{kOutputUnknown};
++inline bool OutputIsScRGB() { return g_output_state.load(std::memory_order_relaxed) == kOutputScRGB; }
++inline bool ShadowWanted() { return Enabled() && (Get().measure || OutputIsScRGB()); }
++
+ /** Set by draw_state on every color resolve: the EDRAM base of its source and a counter (ends the shadow chain). */
+ inline std::atomic<u32> g_last_color_resolve_base{0xFFFFFFFFu};
+ inline std::atomic<u64> g_color_resolve_serial{0};
+@@ -78,6 +93,8 @@ struct ComposeConstants {
+ static_assert(sizeof(ComposeConstants) == 12 * 4);
+ constexpr u32 kFlagShadowValid = 1u << 0;
+ constexpr u32 kFlagSwapRB = 1u << 1;
++constexpr u32 kFlagOutputSDR = 1u << 2;    // Vulkan: write the SDR image (display-referred), not scRGB.
++constexpr u32 kFlagFinalSwapRB = 1u << 3;  // Vulkan: the 8-bit frontbuffer view comes with red and blue swapped.
+ 
+ /** u32 slots written by the compose pass for each frame. */
+ enum StatSlot : u32 {
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
+index fe6cc7a..4944dce 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <rex/logging/log_category.h>
+ #include <rex/platform.h>
++#include "gpu/xenos/eden_hdr.h"
+ #include "gpu/xenos/host/library_name.h"
+ #include "gpu/xenos/host/vulkan/vulkan_instance.h"
+ #include <cstdlib>
+@@ -137,6 +138,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+                                &vulkan_instance->extensions_.ext_KHR_portability_enumeration);
+   if (with_surface) {
+     requested_extensions.emplace("VK_KHR_surface", &vulkan_instance->extensions_.ext_KHR_surface);
++    // eden (HDR): without this extension the surface reports only sRGB color spaces.
++    if (eden_hdr::Enabled() && !eden_hdr::Get().measure) {
++      requested_extensions.emplace("VK_EXT_swapchain_colorspace",
++                                   &vulkan_instance->extensions_.ext_EXT_swapchain_colorspace);
++    }
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+     requested_extensions.emplace("VK_KHR_xcb_surface",
+                                  &vulkan_instance->extensions_.ext_KHR_xcb_surface);
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_instance.h b/src/gpu/xenos/host/vulkan/vulkan_instance.h
+index 07f161e..4459e2e 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_instance.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_instance.h
+@@ -128,6 +128,8 @@ class VulkanInstance : public rex::NonCopyable {
+     bool ext_1_1_KHR_get_physical_device_properties2 = false;
+     bool ext_EXT_debug_utils = false;
+     bool ext_KHR_portability_enumeration = false;
++    // eden (HDR): requested only with EDEN_HDR=1; scRGB surface formats need it.
++    bool ext_EXT_swapchain_colorspace = false;
+   };
+ 
+   const Extensions& GetExtensions() const { return extensions_; }
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index 6b2a2d5..096214b 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -16,6 +16,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <memory>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -732,6 +733,50 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+     }
+   }
+ 
++  // eden (HDR): scRGB (linear, BT.709 primaries, 1.0 = 80 nits) when the surface offers it. If it
++  // does not, one warning and the SDR format chosen above; the compose pass then writes the SDR image.
++  if (eden_hdr::Enabled()) {
++    const eden_hdr::Settings& eden_settings = eden_hdr::Get();
++    bool eden_scrgb = false;
++    if (!eden_settings.measure) {
++      for (const VkSurfaceFormatKHR& surface_format : surface_formats) {
++        if (surface_format.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
++            surface_format.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) {
++          image_format = surface_format;
++          eden_scrgb = true;
++          break;
++        }
++      }
++    }
++    eden_hdr::g_output_state.store(eden_scrgb ? eden_hdr::kOutputScRGB : eden_hdr::kOutputSDR,
++                                   std::memory_order_relaxed);
++    static int eden_logged = -1;
++    if (eden_logged != static_cast<int>(eden_scrgb)) {
++      eden_logged = static_cast<int>(eden_scrgb);
++      if (eden_scrgb) {
++        REXUI_INFO("eden hdr: scRGB swap chain (R16G16B16A16_SFLOAT, EXTENDED_SRGB_LINEAR)");
++      } else if (eden_settings.measure) {
++        REXUI_WARN("eden hdr: EDEN_HDR_MEASURE=1, SDR presentation on purpose; shadow, compose and statistics run");
++      } else {
++        // The formats that are not sRGB, as format/color space numbers, to see what the surface does offer.
++        std::string eden_non_srgb;
++        for (const VkSurfaceFormatKHR& surface_format : surface_formats) {
++          if (surface_format.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
++            eden_non_srgb += " " + std::to_string(static_cast<u32>(surface_format.format)) + "/" +
++                             std::to_string(static_cast<u32>(surface_format.colorSpace));
++          }
++        }
++        REXUI_WARN(
++            "eden hdr: the surface offers no scRGB (R16G16B16A16_SFLOAT + EXTENDED_SRGB_LINEAR, 97/1000104002): {} "
++            "formats, not sRGB:{}; VK_EXT_swapchain_colorspace {}. Presenting SDR as usual, without the HDR shadow "
++            "(EDEN_HDR_MEASURE=1 measures anyway)",
++            surface_formats.size(), eden_non_srgb.empty() ? " none" : eden_non_srgb,
++            vulkan_device->GetVulkanInstance()->GetExtensions().ext_EXT_swapchain_colorspace ? "on"
++                                                                                           : "not available");
++      }
++    }
++  }
++
+   std::vector<VkPresentModeKHR> present_modes;
+   VkResult present_modes_get_result;
+   for (;;) {
+@@ -904,7 +949,7 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
+   image_create_info.pNext = nullptr;
+   image_create_info.flags = 0;
+   image_create_info.imageType = VK_IMAGE_TYPE_2D;
+-  image_create_info.format = kGuestOutputFormat;
++  image_create_info.format = GetGuestOutputFormat();
+   image_create_info.extent.width = extent_.width;
+   image_create_info.extent.height = extent_.height;
+   image_create_info.extent.depth = 1;
+@@ -933,7 +978,7 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
+   image_view_create_info.flags = 0;
+   image_view_create_info.image = image_;
+   image_view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+-  image_view_create_info.format = kGuestOutputFormat;
++  image_view_create_info.format = GetGuestOutputFormat();
+   image_view_create_info.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+   image_view_create_info.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+   image_view_create_info.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.h b/src/gpu/xenos/host/vulkan/vulkan_presenter.h
+index 1b438d5..8a31505 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.h
+@@ -20,6 +20,7 @@
+ #include <vector>
+ 
+ #include <rex/assert.h>
++#include "gpu/xenos/eden_hdr.h"
+ #include "gpu/xenos/host/presenter.h"
+ #include "gpu/xenos/host/surface.h"
+ #include <rex/types.h>
+@@ -82,7 +83,11 @@ class VulkanPresenter final : public Presenter {
+   /** Maximum number of guest output image versions alive at once. */
+   static constexpr size_t kMaxActiveGuestOutputImageVersions = kGuestOutputMailboxSize;
+ 
+-  static constexpr VkFormat kGuestOutputFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
++  // eden (HDR): with EDEN_HDR=1 the guest output is FP16 (scRGB when the swap chain is scRGB, the
++  // SDR image otherwise, see eden_hdr::g_output_state). Without it, the format is the original one.
++  static VkFormat GetGuestOutputFormat() {
++    return eden_hdr::Enabled() ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
++  }
+   /** Stage, access and layout in which the refresher acquires and releases the guest output. */
+   static constexpr VkPipelineStageFlagBits kGuestOutputInternalStageMask =
+       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+@@ -102,7 +107,7 @@ class VulkanPresenter final : public Presenter {
+           image_written_(image_ever_written_previously) {}
+ 
+     /**
+-     * Returns the guest output image in kGuestOutputFormat, usable as color attachment, sampled
++     * Returns the guest output image in GetGuestOutputFormat(), usable as color attachment, sampled
+      * image and transfer source.
+      */
+     VkImage GetImage() const { return image_; }
+diff --git a/src/gpu/xenos/shaders/eden_hdr_compose.cs.glsl b/src/gpu/xenos/shaders/eden_hdr_compose.cs.glsl
+new file mode 100644
+index 0000000..ba99c64
+--- /dev/null
++++ b/src/gpu/xenos/shaders/eden_hdr_compose.cs.glsl
+@@ -0,0 +1,100 @@
++// eden (HDR): composes the HDR output, see gpu/xenos/eden_hdr.h.
++// Vulkan port of eden_hdr_compose.cs.hlsl (D3D12); same math, same statistics slots.
++// eden_final: the final 8-bit frontbuffer (before the gamma ramp). eden_shadow: the FP16 shadow of fs_Merge3Weight
++// and of the draws over it. eden_sdr: the SDR image after the gamma ramp (the FXAA source image, R16G16B16A16_SFLOAT).
++// eden_output: guest output, R16G16B16A16_SFLOAT, written as scRGB (linear, 1.0 = 80 nits), or, with flag 4 (the
++// surface has no scRGB, or EDEN_HDR_MEASURE), as the SDR image untouched; the statistics are the same either way.
++// Below 1.0 the output is exactly the SDR image at paper white; above, the extra energy of the shadow is added with a
++// soft roll-off to the peak, only where the 8-bit image still equals saturate(shadow) (nothing drawn on top).
++// Generate the header with shaders/eden_hdr_spirv.sh (glslang and spirv-tools of the distribution, in the build
++// container): glslangValidator -V, spirv-opt -O, spirv-val, then the u32 array.
++#version 460
++#extension GL_EXT_samplerless_texture_functions : require
++
++layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
++
++layout(push_constant) uniform EdenHdrComposeConstants {
++  uvec2 eden_out_size;
++  uvec2 eden_shadow_size;
++  float eden_paper_scale;
++  float eden_peak_rel;
++  float eden_gamma;
++  uint eden_flags;
++  float eden_blend_lo;
++  float eden_blend_hi;
++  uvec2 eden_pad;
++};
++
++layout(set = 0, binding = 0) uniform texture2D eden_final;
++layout(set = 0, binding = 1) uniform texture2D eden_shadow;
++layout(set = 0, binding = 2) uniform texture2D eden_sdr;
++layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D eden_output;
++layout(std430, set = 0, binding = 4) buffer EdenHdrStats {
++  uint data[8];
++} eden_stats;
++
++shared uint eden_gs[8];
++
++float EdenRolloff(float x) {
++  float k = max(eden_peak_rel - 1.0, 1.0e-4);
++  return x <= 1.0 ? x : 1.0 + k * (1.0 - exp(-(x - 1.0) / k));
++}
++
++void main() {
++  uint gi = gl_LocalInvocationIndex;
++  if (gi < 8u) {
++    eden_gs[gi] = 0u;
++  }
++  barrier();
++  uvec2 id = gl_GlobalInvocationID.xy;
++  if (all(lessThan(id, eden_out_size))) {
++    ivec2 pixel = ivec2(id);
++    vec3 sdr = clamp(texelFetch(eden_sdr, pixel, 0).rgb, 0.0, 1.0);
++    vec3 lin_sdr = pow(sdr, vec3(eden_gamma));
++    vec3 lin = lin_sdr;
++    bool over = false, to_sdr = false, match = false, match_swapped = false;
++    if ((eden_flags & 1u) != 0u) {
++      ivec2 sid = ivec2(min(id, eden_shadow_size - 1u));
++      vec3 sh = max(texelFetch(eden_shadow, sid, 0).rgb, 0.0);
++      if ((eden_flags & 2u) != 0u) {
++        sh = sh.bgr;
++      }
++      vec3 fin = texelFetch(eden_final, pixel, 0).rgb;
++      if ((eden_flags & 8u) != 0u) {
++        fin = fin.bgr;
++      }
++      vec3 dv = abs(clamp(sh, 0.0, 1.0) - fin);
++      float d = max(dv.r, max(dv.g, dv.b));
++      vec3 dvs = abs(clamp(sh.bgr, 0.0, 1.0) - fin);
++      float ds = max(dvs.r, max(dvs.g, dvs.b));
++      float w = smoothstep(eden_blend_lo, eden_blend_hi, d);
++      vec3 x = pow(sh, vec3(eden_gamma));
++      vec3 hdr = vec3(EdenRolloff(x.r), EdenRolloff(x.g), EdenRolloff(x.b));
++      lin = lin_sdr + max(hdr - min(x, 1.0), 0.0) * (1.0 - w);
++      over = any(greaterThan(sh, vec3(1.0)));
++      to_sdr = over && w > 0.5;
++      match = d <= eden_blend_lo;
++      match_swapped = ds <= eden_blend_lo;
++    }
++    vec3 o = lin * eden_paper_scale;
++    imageStore(eden_output, pixel, (eden_flags & 4u) != 0u ? vec4(sdr, 1.0) : vec4(o, 1.0));
++    atomicAdd(eden_gs[0], 1u);
++    if (over) atomicAdd(eden_gs[1], 1u);
++    if (to_sdr) atomicAdd(eden_gs[2], 1u);
++    if (max(lin.r, max(lin.g, lin.b)) > 1.001) atomicAdd(eden_gs[3], 1u);
++    // Non-negative floats order like their bit patterns.
++    atomicMax(eden_gs[4], floatBitsToUint(max(o.r, max(o.g, o.b)) * 80.0));
++    atomicMax(eden_gs[5],
++              floatBitsToUint(max(lin_sdr.r, max(lin_sdr.g, lin_sdr.b)) * eden_paper_scale * 80.0));
++    if (match) atomicAdd(eden_gs[6], 1u);
++    if (match_swapped) atomicAdd(eden_gs[7], 1u);
++  }
++  barrier();
++  if (gi < 8u && eden_gs[gi] != 0u) {
++    if (gi == 4u || gi == 5u) {
++      atomicMax(eden_stats.data[gi], eden_gs[gi]);
++    } else {
++      atomicAdd(eden_stats.data[gi], eden_gs[gi]);
++    }
++  }
++}
+diff --git a/src/gpu/xenos/shaders/eden_hdr_spirv.sh b/src/gpu/xenos/shaders/eden_hdr_spirv.sh
+new file mode 100755
+index 0000000..7199131
+--- /dev/null
++++ b/src/gpu/xenos/shaders/eden_hdr_spirv.sh
+@@ -0,0 +1,30 @@
++#!/bin/bash
++# eden (HDR): regenerates vulkan_spirv/eden_hdr_compose_cs.h from eden_hdr_compose.cs.glsl.
++# The other headers of vulkan_spirv/ came from upstream's `xb buildshaders` (glslang + spirv-opt), which this tree
++# does not carry; this does the same steps with the distribution's glslang and spirv-tools. Run it inside the build
++# container, from the SDK root:
++#   docker run --rm --user $(id -u):$(id -g) -v $PWD:/sdk -w /sdk eden-recomp-build:cl1 \
++#     bash src/gpu/xenos/shaders/eden_hdr_spirv.sh
++set -euo pipefail
++cd "$(dirname "$0")"
++SRC=eden_hdr_compose.cs.glsl
++OUT=vulkan_spirv/eden_hdr_compose_cs.h
++TMP=$(mktemp -d)
++trap 'rm -rf "$TMP"' EXIT
++glslangValidator -V --target-env vulkan1.0 -S comp -o "$TMP/a.spv" "$SRC"
++spirv-opt -O --preserve-bindings "$TMP/a.spv" -o "$TMP/b.spv"
++spirv-val --target-env vulkan1.0 "$TMP/b.spv"
++python3 -I - "$TMP/b.spv" "$OUT" <<'PY'
++import struct, sys
++data = open(sys.argv[1], "rb").read()
++words = struct.unpack("<%dI" % (len(data) // 4), data)
++lines = ["/**", " * eden (HDR): gpu/xenos/shaders/vulkan_spirv/eden_hdr_compose_cs.h", " */", "",
++         "#include <rex/types.h>", "",
++         "// Generated with shaders/eden_hdr_spirv.sh from shaders/eden_hdr_compose.cs.glsl.",
++         "const u32 kEdenHdrComposeCS[] = {"]
++for i in range(0, len(words), 8):
++    lines.append("    " + " ".join("0x%08X," % w for w in words[i:i + 8]))
++lines.append("};")
++open(sys.argv[2], "w").write("\n".join(lines) + "\n")
++print("%s: %d words" % (sys.argv[2], len(words)))
++PY
+diff --git a/src/gpu/xenos/shaders/vulkan_spirv/eden_hdr_compose_cs.h b/src/gpu/xenos/shaders/vulkan_spirv/eden_hdr_compose_cs.h
+new file mode 100644
+index 0000000..f1272ad
+--- /dev/null
++++ b/src/gpu/xenos/shaders/vulkan_spirv/eden_hdr_compose_cs.h
+@@ -0,0 +1,241 @@
++/**
++ * eden (HDR): gpu/xenos/shaders/vulkan_spirv/eden_hdr_compose_cs.h
++ */
++
++#include <rex/types.h>
++
++// Generated with shaders/eden_hdr_spirv.sh from shaders/eden_hdr_compose.cs.glsl.
++const u32 kEdenHdrComposeCS[] = {
++    0x07230203, 0x00010000, 0x0008000B, 0x0000020A, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
++    0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
++    0x0007000F, 0x00000005, 0x00000004, 0x6E69616D, 0x00000000, 0x00000033, 0x00000047, 0x00060010,
++    0x00000004, 0x00000011, 0x00000010, 0x00000008, 0x00000001, 0x00030003, 0x00000002, 0x000001CC,
++    0x000B0004, 0x455F4C47, 0x735F5458, 0x6C706D61, 0x656C7265, 0x745F7373, 0x75747865, 0x665F6572,
++    0x74636E75, 0x736E6F69, 0x00000000, 0x00040005, 0x00000004, 0x6E69616D, 0x00000000, 0x00080005,
++    0x0000000F, 0x6E656445, 0x43726448, 0x6F706D6F, 0x6F436573, 0x6174736E, 0x0073746E, 0x00070006,
++    0x0000000F, 0x00000000, 0x6E656465, 0x74756F5F, 0x7A69735F, 0x00000065, 0x00080006, 0x0000000F,
++    0x00000001, 0x6E656465, 0x6168735F, 0x5F776F64, 0x657A6973, 0x00000000, 0x00080006, 0x0000000F,
++    0x00000002, 0x6E656465, 0x7061705F, 0x735F7265, 0x656C6163, 0x00000000, 0x00070006, 0x0000000F,
++    0x00000003, 0x6E656465, 0x6165705F, 0x65725F6B, 0x0000006C, 0x00060006, 0x0000000F, 0x00000004,
++    0x6E656465, 0x6D61675F, 0x0000616D, 0x00060006, 0x0000000F, 0x00000005, 0x6E656465, 0x616C665F,
++    0x00007367, 0x00070006, 0x0000000F, 0x00000006, 0x6E656465, 0x656C625F, 0x6C5F646E, 0x0000006F,
++    0x00070006, 0x0000000F, 0x00000007, 0x6E656465, 0x656C625F, 0x685F646E, 0x00000069, 0x00060006,
++    0x0000000F, 0x00000008, 0x6E656465, 0x6461705F, 0x00000000, 0x00030005, 0x00000011, 0x00000000,
++    0x00080005, 0x00000033, 0x4C5F6C67, 0x6C61636F, 0x6F766E49, 0x69746163, 0x6E496E6F, 0x00786564,
++    0x00040005, 0x0000003C, 0x6E656465, 0x0073675F, 0x00080005, 0x00000047, 0x475F6C67, 0x61626F6C,
++    0x766E496C, 0x7461636F, 0x496E6F69, 0x00000044, 0x00050005, 0x0000005E, 0x6E656465, 0x7264735F,
++    0x00000000, 0x00050005, 0x0000008A, 0x6E656465, 0x6168735F, 0x00776F64, 0x00050005, 0x0000009A,
++    0x6E656465, 0x6E69665F, 0x00006C61, 0x00050005, 0x0000010D, 0x6E656465, 0x74756F5F, 0x00747570,
++    0x00060005, 0x00000179, 0x6E656445, 0x53726448, 0x73746174, 0x00000000, 0x00050006, 0x00000179,
++    0x00000000, 0x61746164, 0x00000000, 0x00050005, 0x0000017B, 0x6E656465, 0x6174735F, 0x00007374,
++    0x00030047, 0x0000000F, 0x00000002, 0x00050048, 0x0000000F, 0x00000000, 0x00000023, 0x00000000,
++    0x00050048, 0x0000000F, 0x00000001, 0x00000023, 0x00000008, 0x00050048, 0x0000000F, 0x00000002,
++    0x00000023, 0x00000010, 0x00050048, 0x0000000F, 0x00000003, 0x00000023, 0x00000014, 0x00050048,
++    0x0000000F, 0x00000004, 0x00000023, 0x00000018, 0x00050048, 0x0000000F, 0x00000005, 0x00000023,
++    0x0000001C, 0x00050048, 0x0000000F, 0x00000006, 0x00000023, 0x00000020, 0x00050048, 0x0000000F,
++    0x00000007, 0x00000023, 0x00000024, 0x00050048, 0x0000000F, 0x00000008, 0x00000023, 0x00000028,
++    0x00040047, 0x00000033, 0x0000000B, 0x0000001D, 0x00040047, 0x00000047, 0x0000000B, 0x0000001C,
++    0x00040047, 0x0000005E, 0x00000021, 0x00000002, 0x00040047, 0x0000005E, 0x00000022, 0x00000000,
++    0x00040047, 0x0000008A, 0x00000021, 0x00000001, 0x00040047, 0x0000008A, 0x00000022, 0x00000000,
++    0x00040047, 0x0000009A, 0x00000021, 0x00000000, 0x00040047, 0x0000009A, 0x00000022, 0x00000000,
++    0x00030047, 0x0000010D, 0x00000019, 0x00040047, 0x0000010D, 0x00000021, 0x00000003, 0x00040047,
++    0x0000010D, 0x00000022, 0x00000000, 0x00040047, 0x00000178, 0x00000006, 0x00000004, 0x00030047,
++    0x00000179, 0x00000003, 0x00050048, 0x00000179, 0x00000000, 0x00000023, 0x00000000, 0x00040047,
++    0x0000017B, 0x00000021, 0x00000004, 0x00040047, 0x0000017B, 0x00000022, 0x00000000, 0x00040047,
++    0x0000018B, 0x0000000B, 0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
++    0x00030016, 0x00000006, 0x00000020, 0x00040015, 0x0000000D, 0x00000020, 0x00000000, 0x00040017,
++    0x0000000E, 0x0000000D, 0x00000002, 0x000B001E, 0x0000000F, 0x0000000E, 0x0000000E, 0x00000006,
++    0x00000006, 0x00000006, 0x0000000D, 0x00000006, 0x00000006, 0x0000000E, 0x00040020, 0x00000010,
++    0x00000009, 0x0000000F, 0x0004003B, 0x00000010, 0x00000011, 0x00000009, 0x00040015, 0x00000012,
++    0x00000020, 0x00000001, 0x0004002B, 0x00000012, 0x00000013, 0x00000003, 0x00040020, 0x00000014,
++    0x00000009, 0x00000006, 0x0004002B, 0x00000006, 0x00000017, 0x3F800000, 0x0004002B, 0x00000006,
++    0x00000019, 0x38D1B717, 0x00020014, 0x0000001C, 0x00040020, 0x00000032, 0x00000001, 0x0000000D,
++    0x0004003B, 0x00000032, 0x00000033, 0x00000001, 0x0004002B, 0x0000000D, 0x00000036, 0x00000008,
++    0x0004001C, 0x0000003A, 0x0000000D, 0x00000036, 0x00040020, 0x0000003B, 0x00000004, 0x0000003A,
++    0x0004003B, 0x0000003B, 0x0000003C, 0x00000004, 0x0004002B, 0x0000000D, 0x0000003E, 0x00000000,
++    0x00040020, 0x0000003F, 0x00000004, 0x0000000D, 0x0004002B, 0x0000000D, 0x00000041, 0x00000002,
++    0x0004002B, 0x0000000D, 0x00000042, 0x00000108, 0x00040017, 0x00000045, 0x0000000D, 0x00000003,
++    0x00040020, 0x00000046, 0x00000001, 0x00000045, 0x0004003B, 0x00000046, 0x00000047, 0x00000001,
++    0x0004002B, 0x00000012, 0x0000004B, 0x00000000, 0x00040020, 0x0000004C, 0x00000009, 0x0000000E,
++    0x00040017, 0x0000004F, 0x0000001C, 0x00000002, 0x00040017, 0x00000054, 0x00000012, 0x00000002,
++    0x00040017, 0x00000059, 0x00000006, 0x00000003, 0x00090019, 0x0000005C, 0x00000006, 0x00000001,
++    0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x00040020, 0x0000005D, 0x00000000,
++    0x0000005C, 0x0004003B, 0x0000005D, 0x0000005E, 0x00000000, 0x00040017, 0x00000061, 0x00000006,
++    0x00000004, 0x0004002B, 0x00000006, 0x00000064, 0x00000000, 0x0004002B, 0x00000012, 0x0000006A,
++    0x00000004, 0x0003002A, 0x0000001C, 0x00000073, 0x0004002B, 0x00000012, 0x00000077, 0x00000005,
++    0x00040020, 0x00000078, 0x00000009, 0x0000000D, 0x0004002B, 0x0000000D, 0x0000007B, 0x00000001,
++    0x0004002B, 0x00000012, 0x00000082, 0x00000001, 0x0004003B, 0x0000005D, 0x0000008A, 0x00000000,
++    0x0004003B, 0x0000005D, 0x0000009A, 0x00000000, 0x0004002B, 0x00000012, 0x000000CB, 0x00000006,
++    0x0004002B, 0x00000012, 0x000000CE, 0x00000007, 0x0006002C, 0x00000059, 0x000000F4, 0x00000017,
++    0x00000017, 0x00000017, 0x00040017, 0x000000F5, 0x0000001C, 0x00000003, 0x0004002B, 0x00000006,
++    0x000000FA, 0x3F000000, 0x0004002B, 0x00000012, 0x00000107, 0x00000002, 0x00090019, 0x0000010B,
++    0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000002, 0x00000002, 0x00040020,
++    0x0000010C, 0x00000000, 0x0000010B, 0x0004003B, 0x0000010C, 0x0000010D, 0x00000000, 0x0004002B,
++    0x0000000D, 0x00000112, 0x00000004, 0x0004002B, 0x00000006, 0x00000139, 0x3F8020C5, 0x0004002B,
++    0x00000006, 0x00000148, 0x42A00000, 0x0004002B, 0x0000000D, 0x00000173, 0x00000005, 0x0004001C,
++    0x00000178, 0x0000000D, 0x00000036, 0x0003001E, 0x00000179, 0x00000178, 0x00040020, 0x0000017A,
++    0x00000002, 0x00000179, 0x0004003B, 0x0000017A, 0x0000017B, 0x00000002, 0x00040020, 0x0000017D,
++    0x00000002, 0x0000000D, 0x0004002B, 0x0000000D, 0x0000018A, 0x00000010, 0x0006002C, 0x00000045,
++    0x0000018B, 0x0000018A, 0x00000036, 0x0000007B, 0x0006002C, 0x00000059, 0x00000207, 0x00000064,
++    0x00000064, 0x00000064, 0x0005002C, 0x0000000E, 0x00000208, 0x0000007B, 0x0000007B, 0x0003002E,
++    0x00000059, 0x00000209, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200F8,
++    0x00000005, 0x0004003D, 0x0000000D, 0x00000034, 0x00000033, 0x000500B0, 0x0000001C, 0x00000037,
++    0x00000034, 0x00000036, 0x000300F7, 0x00000039, 0x00000000, 0x000400FA, 0x00000037, 0x00000038,
++    0x00000039, 0x000200F8, 0x00000038, 0x00050041, 0x0000003F, 0x00000040, 0x0000003C, 0x00000034,
++    0x0003003E, 0x00000040, 0x0000003E, 0x000200F9, 0x00000039, 0x000200F8, 0x00000039, 0x000400E0,
++    0x00000041, 0x00000041, 0x00000042, 0x0004003D, 0x00000045, 0x00000048, 0x00000047, 0x0007004F,
++    0x0000000E, 0x00000049, 0x00000048, 0x00000048, 0x00000000, 0x00000001, 0x00050041, 0x0000004C,
++    0x0000004D, 0x00000011, 0x0000004B, 0x0004003D, 0x0000000E, 0x0000004E, 0x0000004D, 0x000500B0,
++    0x0000004F, 0x00000050, 0x00000049, 0x0000004E, 0x0004009B, 0x0000001C, 0x00000051, 0x00000050,
++    0x000300F7, 0x00000053, 0x00000000, 0x000400FA, 0x00000051, 0x00000052, 0x00000053, 0x000200F8,
++    0x00000052, 0x0004007C, 0x00000054, 0x00000058, 0x00000049, 0x0004003D, 0x0000005C, 0x0000005F,
++    0x0000005E, 0x0007005F, 0x00000061, 0x00000062, 0x0000005F, 0x00000058, 0x00000002, 0x0000004B,
++    0x0008004F, 0x00000059, 0x00000063, 0x00000062, 0x00000062, 0x00000000, 0x00000001, 0x00000002,
++    0x0008000C, 0x00000059, 0x00000067, 0x00000001, 0x0000002B, 0x00000063, 0x00000207, 0x000000F4,
++    0x00050041, 0x00000014, 0x0000006B, 0x00000011, 0x0000006A, 0x0004003D, 0x00000006, 0x0000006C,
++    0x0000006B, 0x00060050, 0x00000059, 0x0000006D, 0x0000006C, 0x0000006C, 0x0000006C, 0x0007000C,
++    0x00000059, 0x0000006E, 0x00000001, 0x0000001A, 0x00000067, 0x0000006D, 0x00050041, 0x00000078,
++    0x00000079, 0x00000011, 0x00000077, 0x0004003D, 0x0000000D, 0x0000007A, 0x00000079, 0x000500C7,
++    0x0000000D, 0x0000007C, 0x0000007A, 0x0000007B, 0x000500AB, 0x0000001C, 0x0000007D, 0x0000007C,
++    0x0000003E, 0x000300F7, 0x0000007F, 0x00000000, 0x000400FA, 0x0000007D, 0x0000007E, 0x0000007F,
++    0x000200F8, 0x0000007E, 0x00050041, 0x0000004C, 0x00000083, 0x00000011, 0x00000082, 0x0004003D,
++    0x0000000E, 0x00000084, 0x00000083, 0x00050082, 0x0000000E, 0x00000086, 0x00000084, 0x00000208,
++    0x0007000C, 0x0000000E, 0x00000087, 0x00000001, 0x00000026, 0x00000049, 0x00000086, 0x0004007C,
++    0x00000054, 0x00000088, 0x00000087, 0x0004003D, 0x0000005C, 0x0000008B, 0x0000008A, 0x0007005F,
++    0x00000061, 0x0000008D, 0x0000008B, 0x00000088, 0x00000002, 0x0000004B, 0x0008004F, 0x00000059,
++    0x0000008E, 0x0000008D, 0x0000008D, 0x00000000, 0x00000001, 0x00000002, 0x0007000C, 0x00000059,
++    0x00000090, 0x00000001, 0x00000028, 0x0000008E, 0x00000207, 0x000500C7, 0x0000000D, 0x00000093,
++    0x0000007A, 0x00000041, 0x000500AB, 0x0000001C, 0x00000094, 0x00000093, 0x0000003E, 0x000300F7,
++    0x00000096, 0x00000000, 0x000400FA, 0x00000094, 0x00000095, 0x00000096, 0x000200F8, 0x00000095,
++    0x0008004F, 0x00000059, 0x00000098, 0x00000090, 0x00000090, 0x00000002, 0x00000001, 0x00000000,
++    0x000200F9, 0x00000096, 0x000200F8, 0x00000096, 0x000700F5, 0x00000059, 0x000001EA, 0x00000090,
++    0x0000007E, 0x00000098, 0x00000095, 0x0004003D, 0x0000005C, 0x0000009B, 0x0000009A, 0x0007005F,
++    0x00000061, 0x0000009D, 0x0000009B, 0x00000058, 0x00000002, 0x0000004B, 0x0008004F, 0x00000059,
++    0x0000009E, 0x0000009D, 0x0000009D, 0x00000000, 0x00000001, 0x00000002, 0x000500C7, 0x0000000D,
++    0x000000A1, 0x0000007A, 0x00000036, 0x000500AB, 0x0000001C, 0x000000A2, 0x000000A1, 0x0000003E,
++    0x000300F7, 0x000000A4, 0x00000000, 0x000400FA, 0x000000A2, 0x000000A3, 0x000000A4, 0x000200F8,
++    0x000000A3, 0x0008004F, 0x00000059, 0x000000A6, 0x0000009D, 0x00000209, 0x00000002, 0x00000001,
++    0x00000000, 0x000200F9, 0x000000A4, 0x000200F8, 0x000000A4, 0x000700F5, 0x00000059, 0x000001EB,
++    0x0000009E, 0x00000096, 0x000000A6, 0x000000A3, 0x0008000C, 0x00000059, 0x000000AB, 0x00000001,
++    0x0000002B, 0x000001EA, 0x00000207, 0x000000F4, 0x00050083, 0x00000059, 0x000000AD, 0x000000AB,
++    0x000001EB, 0x0006000C, 0x00000059, 0x000000AE, 0x00000001, 0x00000004, 0x000000AD, 0x00050051,
++    0x00000006, 0x000000B1, 0x000000AE, 0x00000000, 0x00050051, 0x00000006, 0x000000B3, 0x000000AE,
++    0x00000001, 0x00050051, 0x00000006, 0x000000B5, 0x000000AE, 0x00000002, 0x0007000C, 0x00000006,
++    0x000000B6, 0x00000001, 0x00000028, 0x000000B3, 0x000000B5, 0x0007000C, 0x00000006, 0x000000B7,
++    0x00000001, 0x00000028, 0x000000B1, 0x000000B6, 0x0008004F, 0x00000059, 0x000000BA, 0x000001EA,
++    0x000001EA, 0x00000002, 0x00000001, 0x00000000, 0x0008000C, 0x00000059, 0x000000BD, 0x00000001,
++    0x0000002B, 0x000000BA, 0x00000207, 0x000000F4, 0x00050083, 0x00000059, 0x000000BF, 0x000000BD,
++    0x000001EB, 0x0006000C, 0x00000059, 0x000000C0, 0x00000001, 0x00000004, 0x000000BF, 0x00050051,
++    0x00000006, 0x000000C3, 0x000000C0, 0x00000000, 0x00050051, 0x00000006, 0x000000C5, 0x000000C0,
++    0x00000001, 0x00050051, 0x00000006, 0x000000C7, 0x000000C0, 0x00000002, 0x0007000C, 0x00000006,
++    0x000000C8, 0x00000001, 0x00000028, 0x000000C5, 0x000000C7, 0x0007000C, 0x00000006, 0x000000C9,
++    0x00000001, 0x00000028, 0x000000C3, 0x000000C8, 0x00050041, 0x00000014, 0x000000CC, 0x00000011,
++    0x000000CB, 0x0004003D, 0x00000006, 0x000000CD, 0x000000CC, 0x00050041, 0x00000014, 0x000000CF,
++    0x00000011, 0x000000CE, 0x0004003D, 0x00000006, 0x000000D0, 0x000000CF, 0x0008000C, 0x00000006,
++    0x000000D2, 0x00000001, 0x00000031, 0x000000CD, 0x000000D0, 0x000000B7, 0x0007000C, 0x00000059,
++    0x000000D8, 0x00000001, 0x0000001A, 0x000001EA, 0x0000006D, 0x00050051, 0x00000006, 0x000000DC,
++    0x000000D8, 0x00000000, 0x00050041, 0x00000014, 0x00000190, 0x00000011, 0x00000013, 0x0004003D,
++    0x00000006, 0x00000191, 0x00000190, 0x00050083, 0x00000006, 0x00000192, 0x00000191, 0x00000017,
++    0x0007000C, 0x00000006, 0x00000193, 0x00000001, 0x00000028, 0x00000192, 0x00000019, 0x000500BC,
++    0x0000001C, 0x00000195, 0x000000DC, 0x00000017, 0x000300F7, 0x000001A3, 0x00000000, 0x000400FA,
++    0x00000195, 0x00000196, 0x00000198, 0x000200F8, 0x00000196, 0x000200F9, 0x000001A3, 0x000200F8,
++    0x00000198, 0x00050083, 0x00000006, 0x0000019C, 0x00000017, 0x000000DC, 0x00050088, 0x00000006,
++    0x0000019E, 0x0000019C, 0x00000193, 0x0006000C, 0x00000006, 0x0000019F, 0x00000001, 0x0000001B,
++    0x0000019E, 0x00050083, 0x00000006, 0x000001A0, 0x00000017, 0x0000019F, 0x00050085, 0x00000006,
++    0x000001A1, 0x00000193, 0x000001A0, 0x00050081, 0x00000006, 0x000001A2, 0x00000017, 0x000001A1,
++    0x000200F9, 0x000001A3, 0x000200F8, 0x000001A3, 0x000700F5, 0x00000006, 0x000001EC, 0x000000DC,
++    0x00000196, 0x000001A2, 0x00000198, 0x00050051, 0x00000006, 0x000000E0, 0x000000D8, 0x00000001,
++    0x000500BC, 0x0000001C, 0x000001AE, 0x000000E0, 0x00000017, 0x000300F7, 0x000001BC, 0x00000000,
++    0x000400FA, 0x000001AE, 0x000001AF, 0x000001B1, 0x000200F8, 0x000001AF, 0x000200F9, 0x000001BC,
++    0x000200F8, 0x000001B1, 0x00050083, 0x00000006, 0x000001B5, 0x00000017, 0x000000E0, 0x00050088,
++    0x00000006, 0x000001B7, 0x000001B5, 0x00000193, 0x0006000C, 0x00000006, 0x000001B8, 0x00000001,
++    0x0000001B, 0x000001B7, 0x00050083, 0x00000006, 0x000001B9, 0x00000017, 0x000001B8, 0x00050085,
++    0x00000006, 0x000001BA, 0x00000193, 0x000001B9, 0x00050081, 0x00000006, 0x000001BB, 0x00000017,
++    0x000001BA, 0x000200F9, 0x000001BC, 0x000200F8, 0x000001BC, 0x000700F5, 0x00000006, 0x000001ED,
++    0x000000E0, 0x000001AF, 0x000001BB, 0x000001B1, 0x00050051, 0x00000006, 0x000000E4, 0x000000D8,
++    0x00000002, 0x000500BC, 0x0000001C, 0x000001C7, 0x000000E4, 0x00000017, 0x000300F7, 0x000001D5,
++    0x00000000, 0x000400FA, 0x000001C7, 0x000001C8, 0x000001CA, 0x000200F8, 0x000001C8, 0x000200F9,
++    0x000001D5, 0x000200F8, 0x000001CA, 0x00050083, 0x00000006, 0x000001CE, 0x00000017, 0x000000E4,
++    0x00050088, 0x00000006, 0x000001D0, 0x000001CE, 0x00000193, 0x0006000C, 0x00000006, 0x000001D1,
++    0x00000001, 0x0000001B, 0x000001D0, 0x00050083, 0x00000006, 0x000001D2, 0x00000017, 0x000001D1,
++    0x00050085, 0x00000006, 0x000001D3, 0x00000193, 0x000001D2, 0x00050081, 0x00000006, 0x000001D4,
++    0x00000017, 0x000001D3, 0x000200F9, 0x000001D5, 0x000200F8, 0x000001D5, 0x000700F5, 0x00000006,
++    0x000001EE, 0x000000E4, 0x000001C8, 0x000001D4, 0x000001CA, 0x00060050, 0x00000059, 0x000000E6,
++    0x000001EC, 0x000001ED, 0x000001EE, 0x0007000C, 0x00000059, 0x000000EB, 0x00000001, 0x00000025,
++    0x000000D8, 0x000000F4, 0x00050083, 0x00000059, 0x000000EC, 0x000000E6, 0x000000EB, 0x0007000C,
++    0x00000059, 0x000000EE, 0x00000001, 0x00000028, 0x000000EC, 0x00000207, 0x00050083, 0x00000006,
++    0x000000F0, 0x00000017, 0x000000D2, 0x0005008E, 0x00000059, 0x000000F1, 0x000000EE, 0x000000F0,
++    0x00050081, 0x00000059, 0x000000F2, 0x0000006E, 0x000000F1, 0x000500BA, 0x000000F5, 0x000000F6,
++    0x000001EA, 0x000000F4, 0x0004009A, 0x0000001C, 0x000000F7, 0x000000F6, 0x000500BA, 0x0000001C,
++    0x000000FB, 0x000000D2, 0x000000FA, 0x000500A7, 0x0000001C, 0x000000FC, 0x000000F7, 0x000000FB,
++    0x000500BC, 0x0000001C, 0x00000100, 0x000000B7, 0x000000CD, 0x000500BC, 0x0000001C, 0x00000104,
++    0x000000C9, 0x000000CD, 0x000200F9, 0x0000007F, 0x000200F8, 0x0000007F, 0x000700F5, 0x0000001C,
++    0x00000206, 0x00000073, 0x00000052, 0x00000104, 0x000001D5, 0x000700F5, 0x0000001C, 0x00000200,
++    0x00000073, 0x00000052, 0x00000100, 0x000001D5, 0x000700F5, 0x0000001C, 0x000001F8, 0x00000073,
++    0x00000052, 0x000000FC, 0x000001D5, 0x000700F5, 0x0000001C, 0x000001F5, 0x00000073, 0x00000052,
++    0x000000F7, 0x000001D5, 0x000700F5, 0x00000059, 0x000001F2, 0x0000006E, 0x00000052, 0x000000F2,
++    0x000001D5, 0x00050041, 0x00000014, 0x00000108, 0x00000011, 0x00000107, 0x0004003D, 0x00000006,
++    0x00000109, 0x00000108, 0x0005008E, 0x00000059, 0x0000010A, 0x000001F2, 0x00000109, 0x0004003D,
++    0x0000010B, 0x0000010E, 0x0000010D, 0x000500C7, 0x0000000D, 0x00000113, 0x0000007A, 0x00000112,
++    0x000500AB, 0x0000001C, 0x00000114, 0x00000113, 0x0000003E, 0x000300F7, 0x00000118, 0x00000000,
++    0x000400FA, 0x00000114, 0x00000117, 0x0000011E, 0x000200F8, 0x00000117, 0x00050051, 0x00000006,
++    0x0000011A, 0x00000067, 0x00000000, 0x00050051, 0x00000006, 0x0000011B, 0x00000067, 0x00000001,
++    0x00050051, 0x00000006, 0x0000011C, 0x00000067, 0x00000002, 0x00070050, 0x00000061, 0x0000011D,
++    0x0000011A, 0x0000011B, 0x0000011C, 0x00000017, 0x000200F9, 0x00000118, 0x000200F8, 0x0000011E,
++    0x00050051, 0x00000006, 0x00000120, 0x0000010A, 0x00000000, 0x00050051, 0x00000006, 0x00000121,
++    0x0000010A, 0x00000001, 0x00050051, 0x00000006, 0x00000122, 0x0000010A, 0x00000002, 0x00070050,
++    0x00000061, 0x00000123, 0x00000120, 0x00000121, 0x00000122, 0x00000017, 0x000200F9, 0x00000118,
++    0x000200F8, 0x00000118, 0x000700F5, 0x00000061, 0x000001F3, 0x0000011D, 0x00000117, 0x00000123,
++    0x0000011E, 0x00040063, 0x0000010E, 0x00000058, 0x000001F3, 0x00050041, 0x0000003F, 0x00000125,
++    0x0000003C, 0x0000004B, 0x000700EA, 0x0000000D, 0x00000126, 0x00000125, 0x0000007B, 0x0000003E,
++    0x0000007B, 0x000300F7, 0x00000129, 0x00000000, 0x000400FA, 0x000001F5, 0x00000128, 0x00000129,
++    0x000200F8, 0x00000128, 0x00050041, 0x0000003F, 0x0000012A, 0x0000003C, 0x00000082, 0x000700EA,
++    0x0000000D, 0x0000012B, 0x0000012A, 0x0000007B, 0x0000003E, 0x0000007B, 0x000200F9, 0x00000129,
++    0x000200F8, 0x00000129, 0x000300F7, 0x0000012E, 0x00000000, 0x000400FA, 0x000001F8, 0x0000012D,
++    0x0000012E, 0x000200F8, 0x0000012D, 0x00050041, 0x0000003F, 0x0000012F, 0x0000003C, 0x00000107,
++    0x000700EA, 0x0000000D, 0x00000130, 0x0000012F, 0x0000007B, 0x0000003E, 0x0000007B, 0x000200F9,
++    0x0000012E, 0x000200F8, 0x0000012E, 0x00050051, 0x00000006, 0x00000132, 0x000001F2, 0x00000000,
++    0x00050051, 0x00000006, 0x00000134, 0x000001F2, 0x00000001, 0x00050051, 0x00000006, 0x00000136,
++    0x000001F2, 0x00000002, 0x0007000C, 0x00000006, 0x00000137, 0x00000001, 0x00000028, 0x00000134,
++    0x00000136, 0x0007000C, 0x00000006, 0x00000138, 0x00000001, 0x00000028, 0x00000132, 0x00000137,
++    0x000500BA, 0x0000001C, 0x0000013A, 0x00000138, 0x00000139, 0x000300F7, 0x0000013C, 0x00000000,
++    0x000400FA, 0x0000013A, 0x0000013B, 0x0000013C, 0x000200F8, 0x0000013B, 0x00050041, 0x0000003F,
++    0x0000013D, 0x0000003C, 0x00000013, 0x000700EA, 0x0000000D, 0x0000013E, 0x0000013D, 0x0000007B,
++    0x0000003E, 0x0000007B, 0x000200F9, 0x0000013C, 0x000200F8, 0x0000013C, 0x00050041, 0x0000003F,
++    0x0000013F, 0x0000003C, 0x0000006A, 0x00050051, 0x00000006, 0x00000141, 0x0000010A, 0x00000000,
++    0x00050051, 0x00000006, 0x00000143, 0x0000010A, 0x00000001, 0x00050051, 0x00000006, 0x00000145,
++    0x0000010A, 0x00000002, 0x0007000C, 0x00000006, 0x00000146, 0x00000001, 0x00000028, 0x00000143,
++    0x00000145, 0x0007000C, 0x00000006, 0x00000147, 0x00000001, 0x00000028, 0x00000141, 0x00000146,
++    0x00050085, 0x00000006, 0x00000149, 0x00000147, 0x00000148, 0x0004007C, 0x0000000D, 0x0000014A,
++    0x00000149, 0x000700EF, 0x0000000D, 0x0000014B, 0x0000013F, 0x0000007B, 0x0000003E, 0x0000014A,
++    0x00050041, 0x0000003F, 0x0000014C, 0x0000003C, 0x00000077, 0x00050051, 0x00000006, 0x0000014E,
++    0x0000006E, 0x00000000, 0x00050051, 0x00000006, 0x00000150, 0x0000006E, 0x00000001, 0x00050051,
++    0x00000006, 0x00000152, 0x0000006E, 0x00000002, 0x0007000C, 0x00000006, 0x00000153, 0x00000001,
++    0x00000028, 0x00000150, 0x00000152, 0x0007000C, 0x00000006, 0x00000154, 0x00000001, 0x00000028,
++    0x0000014E, 0x00000153, 0x00050085, 0x00000006, 0x00000157, 0x00000154, 0x00000109, 0x00050085,
++    0x00000006, 0x00000158, 0x00000157, 0x00000148, 0x0004007C, 0x0000000D, 0x00000159, 0x00000158,
++    0x000700EF, 0x0000000D, 0x0000015A, 0x0000014C, 0x0000007B, 0x0000003E, 0x00000159, 0x000300F7,
++    0x0000015D, 0x00000000, 0x000400FA, 0x00000200, 0x0000015C, 0x0000015D, 0x000200F8, 0x0000015C,
++    0x00050041, 0x0000003F, 0x0000015E, 0x0000003C, 0x000000CB, 0x000700EA, 0x0000000D, 0x0000015F,
++    0x0000015E, 0x0000007B, 0x0000003E, 0x0000007B, 0x000200F9, 0x0000015D, 0x000200F8, 0x0000015D,
++    0x000300F7, 0x00000162, 0x00000000, 0x000400FA, 0x00000206, 0x00000161, 0x00000162, 0x000200F8,
++    0x00000161, 0x00050041, 0x0000003F, 0x00000163, 0x0000003C, 0x000000CE, 0x000700EA, 0x0000000D,
++    0x00000164, 0x00000163, 0x0000007B, 0x0000003E, 0x0000007B, 0x000200F9, 0x00000162, 0x000200F8,
++    0x00000162, 0x000200F9, 0x00000053, 0x000200F8, 0x00000053, 0x000400E0, 0x00000041, 0x00000041,
++    0x00000042, 0x000300F7, 0x00000168, 0x00000000, 0x000400FA, 0x00000037, 0x00000167, 0x00000168,
++    0x000200F8, 0x00000167, 0x00050041, 0x0000003F, 0x0000016A, 0x0000003C, 0x00000034, 0x0004003D,
++    0x0000000D, 0x0000016B, 0x0000016A, 0x000500AB, 0x0000001C, 0x0000016C, 0x0000016B, 0x0000003E,
++    0x000200F9, 0x00000168, 0x000200F8, 0x00000168, 0x000700F5, 0x0000001C, 0x0000016D, 0x00000037,
++    0x00000053, 0x0000016C, 0x00000167, 0x000300F7, 0x0000016F, 0x00000000, 0x000400FA, 0x0000016D,
++    0x0000016E, 0x0000016F, 0x000200F8, 0x0000016E, 0x000500AA, 0x0000001C, 0x00000171, 0x00000034,
++    0x00000112, 0x000500AA, 0x0000001C, 0x00000174, 0x00000034, 0x00000173, 0x000500A6, 0x0000001C,
++    0x00000175, 0x00000171, 0x00000174, 0x000300F7, 0x00000177, 0x00000000, 0x000400FA, 0x00000175,
++    0x00000176, 0x00000183, 0x000200F8, 0x00000176, 0x00060041, 0x0000017D, 0x0000017E, 0x0000017B,
++    0x0000004B, 0x00000034, 0x00050041, 0x0000003F, 0x00000180, 0x0000003C, 0x00000034, 0x0004003D,
++    0x0000000D, 0x00000181, 0x00000180, 0x000700EF, 0x0000000D, 0x00000182, 0x0000017E, 0x0000007B,
++    0x0000003E, 0x00000181, 0x000200F9, 0x00000177, 0x000200F8, 0x00000183, 0x00060041, 0x0000017D,
++    0x00000185, 0x0000017B, 0x0000004B, 0x00000034, 0x00050041, 0x0000003F, 0x00000187, 0x0000003C,
++    0x00000034, 0x0004003D, 0x0000000D, 0x00000188, 0x00000187, 0x000700EA, 0x0000000D, 0x00000189,
++    0x00000185, 0x0000007B, 0x0000003E, 0x00000188, 0x000200F9, 0x00000177, 0x000200F8, 0x00000177,
++    0x000200F9, 0x0000016F, 0x000200F8, 0x0000016F, 0x000100FD, 0x00010038,
++};
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 60f9119..9a1d945 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -36,6 +36,7 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/math.h>
+ #include "gpu/xenos/draw_state.h"
++#include "gpu/xenos/eden_hdr.h"
+ #include "gpu/xenos/pipeline/shader/shader.h"
+ #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+ #include <rex/title.h>
+@@ -56,6 +57,12 @@
+ 
+ static_assert(GLSLANG_VERSION_MAJOR == 11);
+ 
++namespace rex::gpu {
++// eden (HDR exploration): tracing of render_target/cache.cpp (EDEN_RT_FORMATS, EDEN_PS_SEQ_EVERY).
++extern std::atomic<u64> eden_trace_ps_hash;
++extern std::atomic<u64> eden_trace_swap;
++}  // namespace rex::gpu
++
+ namespace rex::gpu::vulkan {
+ 
+ namespace {
+@@ -544,6 +551,7 @@ namespace shaders {
+ #include "../shaders/vulkan_spirv/apply_gamma_table_fxaa_luma_ps.h"
+ #include "../shaders/vulkan_spirv/apply_gamma_table_fxaa_luma_cs.h"
+ #include "../shaders/vulkan_spirv/apply_gamma_table_ps.h"
++#include "../shaders/vulkan_spirv/eden_hdr_compose_cs.h"
+ #include "../shaders/vulkan_spirv/fullscreen_cw_vs.h"
+ #include "../shaders/vulkan_spirv/resolve_downscale_cs.h"
+ }  // namespace shaders
+@@ -1373,7 +1381,8 @@ bool VulkanCommandProcessor::SetupContext() {
+   // No assumptions about outer usage, explicit barriers are required.
+   VkAttachmentDescription swap_apply_gamma_render_pass_attachment;
+   swap_apply_gamma_render_pass_attachment.flags = 0;
+-  swap_apply_gamma_render_pass_attachment.format = gpu::vulkan::VulkanPresenter::kGuestOutputFormat;
++  swap_apply_gamma_render_pass_attachment.format =
++      gpu::vulkan::VulkanPresenter::GetGuestOutputFormat();
+   swap_apply_gamma_render_pass_attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+   swap_apply_gamma_render_pass_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   swap_apply_gamma_render_pass_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+@@ -1763,6 +1772,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+   const VkDevice device = vulkan_device->GetDevice();
+ 
+   DestroyScratchBuffer();
++  EdenHdrShutdown();
+ 
+   for (auto& readback_pair : readback_buffers_) {
+     ReadbackBuffer& readback = readback_pair.second;
+@@ -2197,6 +2207,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+   EdenDiagFrame();
++  eden_trace_swap.fetch_add(1, std::memory_order_relaxed);
+ 
+   if (!graphics_system_)
+     return;
+@@ -2349,6 +2360,17 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+         u32 swap_frame_index = static_cast<u32>(frame_current_ % kMaxFramesInFlight);
+         bool use_fxaa = swap_post_effect == SwapPostEffect::kFXAA ||
+                         swap_post_effect == SwapPostEffect::kFXAAExtreme;
++        // eden (HDR): the compose pass takes the place of FXAA, which is turned off; the gamma
++        // ramp is applied into the FXAA source image (FP16), and the compose pass writes the FP16 guest output.
++        const bool eden_hdr_on = eden_hdr::Enabled();
++        if (eden_hdr_on && use_fxaa) {
++          static bool eden_fxaa_logged = false;
++          if (!eden_fxaa_logged) {
++            eden_fxaa_logged = true;
++            REXGPU_WARN("eden hdr: EDEN_HDR turns off the swap post effect (FXAA)");
++          }
++          use_fxaa = false;
++        }
+ 
+         // The guest initializes the 256 entry table for 8_8_8_8 output and PWL for 2_10_10_10.
+         bool use_pwl_gamma_ramp =
+@@ -2414,6 +2436,25 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+           swap_apply_gamma_compute_pipeline =
+               select_swap_apply_gamma_compute_pipeline(use_pwl_gamma_ramp, false);
+         }
++        bool eden_compose = false;
++        if (eden_hdr_on) {
++          VkPipeline eden_gamma_pipeline =
++              select_swap_apply_gamma_compute_pipeline(use_pwl_gamma_ramp, true);
++          eden_compose = eden_gamma_pipeline != VK_NULL_HANDLE && EdenHdrInitialize() &&
++                         EnsureSwapFXAASourceImage(guest_output_width, guest_output_height);
++          // The guest output is FP16 with EDEN_HDR: the plain gamma compute shaders (rgb10_a2 destination) cannot
++          // write it. Without the compose pass, the graphics path (render pass in the guest output format) is used.
++          swap_apply_gamma_compute_pipeline = eden_compose ? eden_gamma_pipeline : VK_NULL_HANDLE;
++          if (!eden_compose) {
++            static bool eden_compose_failed_logged = false;
++            if (!eden_compose_failed_logged) {
++              eden_compose_failed_logged = true;
++              REXGPU_WARN("eden hdr: the compose pass is not available; presenting the SDR image");
++            }
++          }
++        }
++        // The gamma ramp goes into the FXAA source image for FXAA and for the eden HDR compose pass.
++        const bool use_fxaa_source = use_fxaa || eden_compose;
+         if (swap_source_requires_compute_rb_swap &&
+             swap_apply_gamma_compute_pipeline == VK_NULL_HANDLE) {
+           static bool compute_rb_swap_fallback_missing_logged = false;
+@@ -2523,7 +2564,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+                                      : 0,
+                                  VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                                  VK_IMAGE_LAYOUT_GENERAL);
+-          if (use_fxaa) {
++          if (use_fxaa_source) {
+             PushImageMemoryBarrier(swap_fxaa_source_image_, guest_output_subresource_range,
+                                    swap_fxaa_source_stage_mask_ ? swap_fxaa_source_stage_mask_
+                                                                 : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+@@ -2533,7 +2574,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+           }
+           SubmitBarriers(true);
+ 
+-          if (use_fxaa) {
++          if (use_fxaa_source) {
+             swap_fxaa_source_stage_mask_ = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+             swap_fxaa_source_access_mask_ = VK_ACCESS_SHADER_WRITE_BIT;
+             swap_fxaa_source_layout_ = VK_IMAGE_LAYOUT_GENERAL;
+@@ -2545,7 +2586,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+           VkDescriptorImageInfo swap_descriptor_destination_storage_image_info;
+           swap_descriptor_destination_storage_image_info.sampler = VK_NULL_HANDLE;
+           swap_descriptor_destination_storage_image_info.imageView =
+-              use_fxaa ? swap_fxaa_source_image_view_ : vulkan_context.GetImageView();
++              use_fxaa_source ? swap_fxaa_source_image_view_ : vulkan_context.GetImageView();
+           swap_descriptor_destination_storage_image_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+           VkWriteDescriptorSet swap_descriptor_destination_storage_write;
+           swap_descriptor_destination_storage_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+@@ -2586,6 +2627,132 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+           u32 group_count_y = (guest_output_height + 7) / 8;
+           deferred_command_buffer_.CmdVkDispatch(group_count_x, group_count_y, 1);
+ 
++          if (eden_compose) {
++            // eden (HDR): compose the shadow of the final merge over the SDR image, into scRGB (or
++            // the SDR image itself when the swap chain is not scRGB), and count the statistics of the frame.
++            EdenHdrReadStats();
++            const bool eden_shadow_valid = eden_hdr_shadow_image_ != VK_NULL_HANDLE &&
++                                           eden_hdr_shadow_frame_ == frame_current_;
++            PushImageMemoryBarrier(swap_fxaa_source_image_, guest_output_subresource_range,
++                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
++                                   VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
++                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++            swap_fxaa_source_stage_mask_ = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++            swap_fxaa_source_access_mask_ = VK_ACCESS_SHADER_READ_BIT;
++            swap_fxaa_source_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            swap_fxaa_source_image_submission_ = GetCurrentSubmission();
++            if (eden_shadow_valid &&
++                eden_hdr_shadow_layout_ != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
++              PushImageMemoryBarrier(eden_hdr_shadow_image_, guest_output_subresource_range,
++                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
++                                     eden_hdr_shadow_layout_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++              eden_hdr_shadow_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            }
++            if (eden_shadow_valid) {
++              eden_hdr_shadow_submission_ = GetCurrentSubmission();
++            }
++            // Statistics: zeroed before the pass, copied to the readback slot of this frame after it.
++            PushBufferMemoryBarrier(
++                eden_hdr_stats_buffer_, 0, kEdenHdrStatsSize,
++                eden_hdr_stats_copied_ ? VK_PIPELINE_STAGE_TRANSFER_BIT : VkPipelineStageFlags(0),
++                VK_PIPELINE_STAGE_TRANSFER_BIT,
++                eden_hdr_stats_copied_ ? VK_ACCESS_TRANSFER_READ_BIT : VkAccessFlags(0),
++                VK_ACCESS_TRANSFER_WRITE_BIT);
++            SubmitBarriers(true);
++            VkBufferCopy eden_stats_copy = {0, 0, kEdenHdrStatsSize};
++            deferred_command_buffer_.CmdVkCopyBuffer(eden_hdr_stats_zero_buffer_,
++                                                     eden_hdr_stats_buffer_, 1, &eden_stats_copy);
++            PushBufferMemoryBarrier(eden_hdr_stats_buffer_, 0, kEdenHdrStatsSize,
++                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
++            SubmitBarriers(true);
++
++            VkDescriptorSet eden_set = eden_hdr_compose_sets_[swap_frame_index];
++            VkDescriptorImageInfo eden_image_infos[4];
++            eden_image_infos[0] = {VK_NULL_HANDLE, swap_texture_view,
++                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++            eden_image_infos[1] = {VK_NULL_HANDLE,
++                                   eden_shadow_valid ? eden_hdr_shadow_view_ : swap_texture_view,
++                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++            eden_image_infos[2] = {VK_NULL_HANDLE, swap_fxaa_source_image_view_,
++                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++            eden_image_infos[3] = {VK_NULL_HANDLE, vulkan_context.GetImageView(),
++                                   VK_IMAGE_LAYOUT_GENERAL};
++            VkDescriptorBufferInfo eden_buffer_info = {eden_hdr_stats_buffer_, 0, kEdenHdrStatsSize};
++            VkWriteDescriptorSet eden_writes[5];
++            for (u32 i = 0; i < 5; ++i) {
++              VkWriteDescriptorSet& eden_write = eden_writes[i];
++              eden_write = {};
++              eden_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++              eden_write.dstSet = eden_set;
++              eden_write.dstBinding = i;
++              eden_write.descriptorCount = 1;
++              if (i < 3) {
++                eden_write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++                eden_write.pImageInfo = &eden_image_infos[i];
++              } else if (i == 3) {
++                eden_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++                eden_write.pImageInfo = &eden_image_infos[i];
++              } else {
++                eden_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++                eden_write.pBufferInfo = &eden_buffer_info;
++              }
++            }
++            dfn.vkUpdateDescriptorSets(device, 5, eden_writes, 0, nullptr);
++
++            const eden_hdr::Settings& eden_settings = eden_hdr::Get();
++            eden_hdr::ComposeConstants eden_constants = {};
++            eden_constants.out_size[0] = guest_output_width;
++            eden_constants.out_size[1] = guest_output_height;
++            eden_constants.shadow_size[0] =
++                eden_shadow_valid ? std::min(eden_hdr_shadow_valid_width_, eden_hdr_shadow_width_) : 1;
++            eden_constants.shadow_size[1] =
++                eden_shadow_valid ? std::min(eden_hdr_shadow_valid_height_, eden_hdr_shadow_height_)
++                                  : 1;
++            eden_constants.paper_scale = eden_settings.paper_white_nits / 80.0f;
++            eden_constants.peak_rel =
++                std::max(eden_hdr_peak_nits_ / eden_settings.paper_white_nits, 1.0f);
++            eden_constants.gamma = 2.2f;
++            eden_constants.flags =
++                (eden_shadow_valid ? eden_hdr::kFlagShadowValid : 0u) |
++                (eden_settings.swap_rb ? eden_hdr::kFlagSwapRB : 0u) |
++                (eden_hdr::OutputIsScRGB() ? 0u : eden_hdr::kFlagOutputSDR) |
++                (swap_source_requires_compute_rb_swap ? eden_hdr::kFlagFinalSwapRB : 0u);
++            eden_constants.blend_lo = 2.5f / 255.0f;
++            eden_constants.blend_hi = 8.0f / 255.0f;
++            deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
++                                                             eden_hdr_compose_pipeline_layout_, 0, 1,
++                                                             &eden_set, 0, nullptr);
++            deferred_command_buffer_.CmdVkPushConstants(eden_hdr_compose_pipeline_layout_,
++                                                        VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                                                        sizeof(eden_constants), &eden_constants);
++            BindExternalComputePipeline(eden_hdr_compose_pipeline_);
++            deferred_command_buffer_.CmdVkDispatch(group_count_x, group_count_y, 1);
++
++            const u32 eden_slot = swap_frame_index;
++            PushBufferMemoryBarrier(eden_hdr_stats_buffer_, 0, kEdenHdrStatsSize,
++                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
++                                    VK_ACCESS_TRANSFER_READ_BIT);
++            SubmitBarriers(true);
++            eden_stats_copy.dstOffset = eden_slot * kEdenHdrStatsSize;
++            deferred_command_buffer_.CmdVkCopyBuffer(eden_hdr_stats_buffer_,
++                                                     eden_hdr_stats_readback_buffer_, 1,
++                                                     &eden_stats_copy);
++            PushBufferMemoryBarrier(eden_hdr_stats_readback_buffer_, eden_stats_copy.dstOffset,
++                                    kEdenHdrStatsSize, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++                                    VK_ACCESS_HOST_READ_BIT);
++            eden_hdr_stats_copied_ = true;
++            eden_hdr_stats_slot_frame_[eden_slot] = frame_current_;
++            eden_hdr_stats_slot_shadow_[eden_slot] = eden_shadow_valid;
++          }
++
+           if (use_fxaa) {
+             PushImageMemoryBarrier(swap_fxaa_source_image_, guest_output_subresource_range,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+@@ -3729,6 +3896,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   texture_cache_->RequestTextures(used_texture_mask);
+ 
+   const VulkanPipelineCache::IPipelineLayoutProvider* pipeline_layout_provider;
++  eden_trace_ps_hash.store(pixel_shader ? pixel_shader->GetUcodeDataHash() : 0,
++                           std::memory_order_relaxed);
+   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                     normalized_color_mask, *vertex_shader)) {
+     return draw_fail("render_target_update");
+@@ -3755,6 +3924,80 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   if (pipeline == VK_NULL_HANDLE || pipeline_layout_provider == nullptr) {
+     return draw_fail("pipeline_lookup");
+   }
++
++  // eden (HDR): the final merge pass, and every later draw into the same
++  // render target up to its resolve (effects, 3D objects and UI over the merged image), is drawn again, unchanged,
++  // into a host FP16 image of the size of that render target. Same shaders, pipeline layout, bindings, dynamic
++  // state and depth / stencil buffer and test, but without depth / stencil writes and issued just before the
++  // original draw, so it sees the same depth and stencil; only the color target (FP16 instead of the 8-bit EDRAM
++  // RT) changes, so the guest sees nothing. Only with EDEN_HDR=1 and a scRGB swap chain (or EDEN_HDR_MEASURE=1).
++  VkPipeline eden_shadow_pipeline = VK_NULL_HANDLE;
++  bool eden_shadow_is_merge = false;
++  bool eden_shadow_depth = false;
++  if (pixel_shader && eden_hdr::ShadowWanted()) {
++    u32 eden_color0_key = 0, eden_color0_base_tiles = 0;
++    if (render_target_cache_->EdenGetLastUpdateColor0(&eden_color0_key, &eden_color0_base_tiles,
++                                                      &eden_shadow_depth)) {
++      eden_shadow_is_merge = eden_hdr::IsFinalMergePixelShader(pixel_shader->GetUcodeDataHash());
++      const bool eden_overlay = !eden_shadow_is_merge && eden_hdr_track_frame_ == frame_current_ &&
++                                eden_color0_key == eden_hdr_track_key_;
++      if (eden_shadow_is_merge) {
++        eden_hdr_track_key_ = eden_color0_key;
++        eden_hdr_track_base_tiles_ = eden_color0_base_tiles;
++        eden_hdr_track_frame_ = frame_current_;
++      }
++      // The shadow pass needs VK_KHR_dynamic_rendering (the path this title runs on); with render passes there is
++      // no shadow and the compose pass presents the SDR image.
++      const bool eden_dynamic_rendering = GetVulkanSettings().dynamic_rendering.Get() &&
++                                          device_properties.dynamicRendering;
++      if ((eden_shadow_is_merge || eden_overlay) && !memexport_writes_possible &&
++          eden_dynamic_rendering && EdenHdrInitialize()) {
++        VulkanRenderTargetCache::RenderPassKey eden_render_pass_key =
++            render_target_cache_->GetLastUpdateRenderPassKey();
++        eden_render_pass_key.depth_and_color_used = eden_shadow_depth ? 0b11 : 0b10;
++        if (!eden_shadow_depth) {
++          eden_render_pass_key.depth_format = xenos::DepthRenderTargetFormat(0);
++        }
++        eden_render_pass_key.color_0_view_format = xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT;
++        eden_render_pass_key.color_1_view_format = xenos::ColorRenderTargetFormat(0);
++        eden_render_pass_key.color_2_view_format = xenos::ColorRenderTargetFormat(0);
++        eden_render_pass_key.color_3_view_format = xenos::ColorRenderTargetFormat(0);
++        eden_render_pass_key.color_rts_use_transfer_formats = 0;
++        xenos::reg::RB_DEPTHCONTROL eden_depth_control = normalized_depth_control;
++        eden_depth_control.z_write_enable = 0;
++        eden_depth_control.stencilfail = xenos::StencilOp::kKeep;
++        eden_depth_control.stencilzpass = xenos::StencilOp::kKeep;
++        eden_depth_control.stencilzfail = xenos::StencilOp::kKeep;
++        eden_depth_control.stencilfail_bf = xenos::StencilOp::kKeep;
++        eden_depth_control.stencilzpass_bf = xenos::StencilOp::kKeep;
++        eden_depth_control.stencilzfail_bf = xenos::StencilOp::kKeep;
++        if (!eden_shadow_depth) {
++          eden_depth_control.stencil_enable = 0;
++          eden_depth_control.z_enable = 0;
++        }
++        const VulkanPipelineCache::IPipelineLayoutProvider* eden_layout_provider = nullptr;
++        void* eden_pipeline_handle = nullptr;
++        bool eden_is_placeholder = false;
++        if (pipeline_cache_->ConfigurePipeline(vertex_shader_translation, pixel_shader_translation,
++                                               primitive_processing_result, eden_depth_control,
++                                               normalized_color_mask & 0xF, eden_render_pass_key,
++                                               eden_shadow_pipeline, eden_layout_provider,
++                                               &eden_pipeline_handle)) {
++          pipeline_cache_->GetPipelineAndLayoutByHandle(eden_pipeline_handle, eden_shadow_pipeline,
++                                                        eden_layout_provider, &eden_is_placeholder);
++          if (eden_is_placeholder || eden_layout_provider != pipeline_layout_provider) {
++            eden_shadow_pipeline = VK_NULL_HANDLE;
++          }
++        } else {
++          eden_shadow_pipeline = VK_NULL_HANDLE;
++        }
++      }
++      if (eden_overlay && eden_shadow_pipeline == VK_NULL_HANDLE) {
++        ++eden_hdr_overlay_skipped_;
++      }
++    }
++  }
++
+   if (current_guest_graphics_pipeline_ != pipeline) {
+     deferred_command_buffer_.CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+     current_guest_graphics_pipeline_ = pipeline;
+@@ -4028,9 +4271,112 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+     d.indices = static_cast<u32>(primitive_processing_result.index_buffer_type);
+     d.memexport = static_cast<u32>(memexport_ranges_.size());
+   }
++  // eden (HDR): issues the draw about to be issued into the FP16 shadow first (see eden_shadow_pipeline above), in
++  // its own dynamic rendering pass (the shadow as color, the depth buffer of the game loaded and stored but not
++  // written), then enters the pass of the render target cache again and rebinds the guest pipeline.
++  auto eden_hdr_shadow_draw = [&](bool indexed) {
++    if (eden_shadow_pipeline == VK_NULL_HANDLE) {
++      return;
++    }
++    // Overlays need a shadow that the merge of this frame wrote.
++    if (!eden_shadow_is_merge && eden_hdr_shadow_frame_ != frame_current_) {
++      ++eden_hdr_overlay_skipped_;
++      return;
++    }
++    const VulkanRenderTargetCache::Framebuffer* eden_framebuffer =
++        render_target_cache_->GetLastUpdateFramebuffer();
++    if (!eden_framebuffer || !EdenHdrEnsureShadow(eden_framebuffer->host_extent.width,
++                                                  eden_framebuffer->host_extent.height)) {
++      return;
++    }
++    if (eden_hdr_shadow_layout_ != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
++      const bool eden_was_read = eden_hdr_shadow_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++      PushImageMemoryBarrier(
++          eden_hdr_shadow_image_, gpu::vulkan::objects::BuildSubresourceRange(),
++          eden_was_read ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VkPipelineStageFlags(0),
++          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++          eden_was_read ? VK_ACCESS_SHADER_READ_BIT : VkAccessFlags(0),
++          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++          eden_hdr_shadow_layout_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
++      eden_hdr_shadow_layout_ = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++    }
++    // Leaves the pass of the render target cache.
++    SubmitBarriers(true);
++    VkRenderingAttachmentInfo eden_guest_color_attachments[xenos::kMaxColorRenderTargets];
++    VkRenderingAttachmentInfo eden_depth_attachment;
++    VkRenderingAttachmentInfo eden_stencil_attachment;
++    u32 eden_guest_color_attachment_count = 0;
++    render_target_cache_->GetLastUpdateRenderingAttachments(
++        eden_guest_color_attachments, &eden_guest_color_attachment_count, &eden_depth_attachment,
++        &eden_stencil_attachment);
++    const bool eden_depth = eden_shadow_depth &&
++                            eden_depth_attachment.sType == VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
++    if (eden_depth != eden_shadow_depth) {
++      // The pipeline was made for a pass with depth; never draw it into a pass without.
++      SubmitBarriersAndEnterRenderTargetCacheRenderPass(
++          render_target_cache_->GetLastUpdateRenderPass(), eden_framebuffer);
++      return;
++    }
++    VkRenderingAttachmentInfo eden_color_attachment = {};
++    eden_color_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
++    eden_color_attachment.imageView = eden_hdr_shadow_view_;
++    eden_color_attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++    eden_color_attachment.resolveMode = VK_RESOLVE_MODE_NONE;
++    eden_color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
++    eden_color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++    VkRenderingInfo eden_rendering_info = {};
++    eden_rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
++    eden_rendering_info.renderArea.extent = eden_framebuffer->host_extent;
++    eden_rendering_info.layerCount = 1;
++    eden_rendering_info.colorAttachmentCount = 1;
++    eden_rendering_info.pColorAttachments = &eden_color_attachment;
++    eden_rendering_info.pDepthAttachment = eden_depth ? &eden_depth_attachment : nullptr;
++    eden_rendering_info.pStencilAttachment = eden_depth ? &eden_stencil_attachment : nullptr;
++    deferred_command_buffer_.CmdVkBeginRendering(&eden_rendering_info);
++    deferred_command_buffer_.CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, eden_shadow_pipeline);
++    if (indexed) {
++      deferred_command_buffer_.CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count,
++                                                1, 0, 0, 0);
++    } else {
++      deferred_command_buffer_.CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0,
++                                         0);
++    }
++    deferred_command_buffer_.CmdVkEndRendering();
++    eden_hdr_shadow_submission_ = GetCurrentSubmission();
++    // Back to the pass of the render target cache and the guest pipeline, for the original draw.
++    SubmitBarriersAndEnterRenderTargetCacheRenderPass(
++        render_target_cache_->GetLastUpdateRenderPass(), eden_framebuffer);
++    deferred_command_buffer_.CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
++    current_guest_graphics_pipeline_ = pipeline;
++    current_external_graphics_pipeline_ = VK_NULL_HANDLE;
++    if (eden_shadow_is_merge) {
++      // The merge covers the screen, so it replaces whatever an earlier frame left in the shadow.
++      eden_hdr_shadow_frame_ = frame_current_;
++      draw_state::Scissor eden_scissor;
++      draw_state::GetScissor(regs, eden_scissor);
++      eden_hdr_shadow_valid_width_ =
++          (eden_scissor.offset[0] + eden_scissor.extent[0]) * draw_resolution_scale_x;
++      eden_hdr_shadow_valid_height_ =
++          (eden_scissor.offset[1] + eden_scissor.extent[1]) * draw_resolution_scale_y;
++      ++eden_hdr_shadow_draws_;
++    } else {
++      ++eden_hdr_overlay_draws_;
++    }
++    static bool eden_logged_merge = false, eden_logged_overlay = false;
++    bool& eden_logged = eden_shadow_is_merge ? eden_logged_merge : eden_logged_overlay;
++    if (!eden_logged) {
++      eden_logged = true;
++      REXGPU_INFO("eden hdr: first shadow {} (ps {:016X}) into FP16 {}x{}{}",
++                  eden_shadow_is_merge ? "of the final merge" : "of a draw over it",
++                  pixel_shader->GetUcodeDataHash(), eden_hdr_shadow_width_, eden_hdr_shadow_height_,
++                  eden_depth ? ", with the depth buffer" : "");
++    }
++  };
++
+   if (primitive_processing_result.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
+       shader_32bit_index_dma) {
++    eden_hdr_shadow_draw(false);
+     deferred_command_buffer_.CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
+   } else {
+     std::pair<VkBuffer, VkDeviceSize> index_buffer;
+@@ -4062,6 +4408,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+         primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
+             ? VK_INDEX_TYPE_UINT16
+             : VK_INDEX_TYPE_UINT32);
++    eden_hdr_shadow_draw(true);
+     deferred_command_buffer_.CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count, 1,
+                                               0, 0, 0);
+   }
+@@ -4351,6 +4698,21 @@ bool VulkanCommandProcessor::IssueCopy() {
+   REX_PROFILE_SCOPE("gpu");
+ #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
+ 
++  // eden (HDR): a color resolve from the render target of the final merge ends the shadow chain of the frame.
++  struct EdenChainEnd {
++    VulkanCommandProcessor& cp;
++    u64 serial;
++    ~EdenChainEnd() {
++      if (cp.eden_hdr_track_frame_ != UINT64_MAX &&
++          eden_hdr::g_color_resolve_serial.load(std::memory_order_relaxed) != serial &&
++          eden_hdr::g_last_color_resolve_base.load(std::memory_order_relaxed) ==
++              cp.eden_hdr_track_base_tiles_) {
++        cp.eden_hdr_track_frame_ = UINT64_MAX;
++        ++cp.eden_hdr_chain_resolves_;
++      }
++    }
++  } eden_chain_end{*this, eden_hdr::g_color_resolve_serial.load(std::memory_order_relaxed)};
++
+   if (!BeginSubmission(true)) {
+     return false;
+   }
+@@ -6670,4 +7032,299 @@ u32 VulkanCommandProcessor::WriteTransientTextureBindings(
+   return descriptor_set_write_count;
+ }
+ 
++bool VulkanCommandProcessor::EdenHdrInitialize() {
++  if (eden_hdr_initialized_ || eden_hdr_failed_) {
++    return eden_hdr_initialized_;
++  }
++  eden_hdr_failed_ = true;
++  const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  const VkDevice device = vulkan_device->GetDevice();
++
++  // Compose pass: final, shadow and SDR as sampled images, the output as storage image, the statistics buffer.
++  VkDescriptorSetLayoutBinding bindings[5] = {};
++  for (u32 i = 0; i < 5; ++i) {
++    bindings[i].binding = i;
++    bindings[i].descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
++                                       : (i == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
++                                                 : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
++    bindings[i].descriptorCount = 1;
++    bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++  }
++  VkDescriptorSetLayoutCreateInfo set_layout_create_info = {};
++  set_layout_create_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
++  set_layout_create_info.bindingCount = 5;
++  set_layout_create_info.pBindings = bindings;
++  if (dfn.vkCreateDescriptorSetLayout(device, &set_layout_create_info, nullptr,
++                                      &eden_hdr_compose_set_layout_) != VK_SUCCESS) {
++    REXGPU_ERROR("eden hdr: failed to create the compose descriptor set layout");
++    return false;
++  }
++  VkDescriptorPoolSize pool_sizes[3] = {
++      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3 * kMaxFramesInFlight},
++      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxFramesInFlight},
++      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxFramesInFlight},
++  };
++  VkDescriptorPoolCreateInfo pool_create_info = {};
++  pool_create_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
++  pool_create_info.maxSets = kMaxFramesInFlight;
++  pool_create_info.poolSizeCount = 3;
++  pool_create_info.pPoolSizes = pool_sizes;
++  if (dfn.vkCreateDescriptorPool(device, &pool_create_info, nullptr, &eden_hdr_compose_pool_) !=
++      VK_SUCCESS) {
++    REXGPU_ERROR("eden hdr: failed to create the compose descriptor pool");
++    return false;
++  }
++  VkDescriptorSetAllocateInfo set_allocate_info = {};
++  set_allocate_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++  set_allocate_info.descriptorPool = eden_hdr_compose_pool_;
++  set_allocate_info.descriptorSetCount = 1;
++  set_allocate_info.pSetLayouts = &eden_hdr_compose_set_layout_;
++  for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
++    if (dfn.vkAllocateDescriptorSets(device, &set_allocate_info, &eden_hdr_compose_sets_[i]) !=
++        VK_SUCCESS) {
++      REXGPU_ERROR("eden hdr: failed to allocate the compose descriptor sets");
++      return false;
++    }
++  }
++  VkPushConstantRange push_constant_range = {VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                                             sizeof(eden_hdr::ComposeConstants)};
++  VkPipelineLayoutCreateInfo pipeline_layout_create_info = {};
++  pipeline_layout_create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
++  pipeline_layout_create_info.setLayoutCount = 1;
++  pipeline_layout_create_info.pSetLayouts = &eden_hdr_compose_set_layout_;
++  pipeline_layout_create_info.pushConstantRangeCount = 1;
++  pipeline_layout_create_info.pPushConstantRanges = &push_constant_range;
++  if (dfn.vkCreatePipelineLayout(device, &pipeline_layout_create_info, nullptr,
++                                 &eden_hdr_compose_pipeline_layout_) != VK_SUCCESS) {
++    REXGPU_ERROR("eden hdr: failed to create the compose pipeline layout");
++    return false;
++  }
++  eden_hdr_compose_pipeline_ = gpu::vulkan::objects::CreateComputePipeline(
++      vulkan_device, eden_hdr_compose_pipeline_layout_, shaders::kEdenHdrComposeCS,
++      sizeof(shaders::kEdenHdrComposeCS));
++  if (eden_hdr_compose_pipeline_ == VK_NULL_HANDLE) {
++    REXGPU_ERROR("eden hdr: failed to create the compose pipeline");
++    return false;
++  }
++
++  // Statistics: a storage buffer, a zero buffer to clear it and one readback slot per frame in flight.
++  if (!gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
++          vulkan_device, kEdenHdrStatsSize,
++          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
++              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++          gpu::vulkan::objects::MemoryPurpose::kDeviceLocal, eden_hdr_stats_buffer_,
++          eden_hdr_stats_memory_)) {
++    REXGPU_ERROR("eden hdr: failed to create the statistics buffer");
++    return false;
++  }
++  u32 zero_memory_type = UINT32_MAX;
++  VkDeviceSize zero_memory_size = 0;
++  if (!gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
++          vulkan_device, kEdenHdrStatsSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++          gpu::vulkan::objects::MemoryPurpose::kUpload, eden_hdr_stats_zero_buffer_,
++          eden_hdr_stats_zero_memory_, &zero_memory_type, &zero_memory_size)) {
++    REXGPU_ERROR("eden hdr: failed to create the statistics zero buffer");
++    return false;
++  }
++  void* zero_mapping = nullptr;
++  if (dfn.vkMapMemory(device, eden_hdr_stats_zero_memory_, 0, VK_WHOLE_SIZE, 0, &zero_mapping) !=
++      VK_SUCCESS) {
++    REXGPU_ERROR("eden hdr: failed to map the statistics zero buffer");
++    return false;
++  }
++  std::memset(zero_mapping, 0, kEdenHdrStatsSize);
++  gpu::vulkan::objects::FlushMappedMemoryRange(vulkan_device, eden_hdr_stats_zero_memory_,
++                                               zero_memory_type, 0, zero_memory_size,
++                                               kEdenHdrStatsSize);
++  dfn.vkUnmapMemory(device, eden_hdr_stats_zero_memory_);
++  if (!gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
++          vulkan_device, kEdenHdrStatsSize * kMaxFramesInFlight, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++          gpu::vulkan::objects::MemoryPurpose::kReadback, eden_hdr_stats_readback_buffer_,
++          eden_hdr_stats_readback_memory_, &eden_hdr_stats_readback_memory_type_)) {
++    REXGPU_ERROR("eden hdr: failed to create the statistics readback buffer");
++    return false;
++  }
++  void* readback_mapping = nullptr;
++  if (dfn.vkMapMemory(device, eden_hdr_stats_readback_memory_, 0, VK_WHOLE_SIZE, 0,
++                      &readback_mapping) == VK_SUCCESS) {
++    eden_hdr_stats_readback_mapping_ = reinterpret_cast<const u32*>(readback_mapping);
++  }
++
++  // Peak: EDEN_HDR_PEAK, else 1000 nits (Vulkan has no query for the peak of the display).
++  const eden_hdr::Settings& settings = eden_hdr::Get();
++  eden_hdr_peak_nits_ = settings.peak_nits > 0.0f ? settings.peak_nits : 1000.0f;
++  REXGPU_INFO("eden hdr: ON (Vulkan). paper white {} nits, peak {} nits ({}); FXAA off{}",
++              settings.paper_white_nits, eden_hdr_peak_nits_,
++              settings.peak_nits > 0.0f ? "EDEN_HDR_PEAK" : "default",
++              settings.measure ? "; EDEN_HDR_MEASURE: SDR presentation" : "");
++  eden_hdr_failed_ = false;
++  eden_hdr_initialized_ = true;
++  return true;
++}
++
++void VulkanCommandProcessor::EdenHdrShutdown() {
++  const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  const VkDevice device = vulkan_device->GetDevice();
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyImageView, device, eden_hdr_shadow_view_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyImage, device, eden_hdr_shadow_image_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, eden_hdr_shadow_memory_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
++                                             eden_hdr_compose_pipeline_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
++                                             eden_hdr_compose_pipeline_layout_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
++                                             eden_hdr_compose_pool_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
++                                             eden_hdr_compose_set_layout_);
++  if (eden_hdr_stats_readback_mapping_) {
++    dfn.vkUnmapMemory(device, eden_hdr_stats_readback_memory_);
++    eden_hdr_stats_readback_mapping_ = nullptr;
++  }
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, eden_hdr_stats_buffer_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, eden_hdr_stats_memory_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
++                                             eden_hdr_stats_zero_buffer_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, eden_hdr_stats_zero_memory_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
++                                             eden_hdr_stats_readback_buffer_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device,
++                                             eden_hdr_stats_readback_memory_);
++  eden_hdr_initialized_ = false;
++  eden_hdr_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
++  eden_hdr_shadow_width_ = eden_hdr_shadow_height_ = 0;
++  eden_hdr_shadow_frame_ = UINT64_MAX;
++  eden_hdr_stats_copied_ = false;
++}
++
++bool VulkanCommandProcessor::EdenHdrEnsureShadow(u32 width, u32 height) {
++  if (eden_hdr_shadow_image_ != VK_NULL_HANDLE && eden_hdr_shadow_width_ == width &&
++      eden_hdr_shadow_height_ == height) {
++    return true;
++  }
++  if (!width || !height) {
++    return false;
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  const VkDevice device = vulkan_device->GetDevice();
++  // The old shadow may still be in use by commands of this or an earlier submission.
++  const u64 destroy_submission = GetCurrentSubmission();
++  if (eden_hdr_shadow_view_ != VK_NULL_HANDLE) {
++    destroy_image_views_.emplace_back(destroy_submission, eden_hdr_shadow_view_);
++    eden_hdr_shadow_view_ = VK_NULL_HANDLE;
++  }
++  if (eden_hdr_shadow_image_ != VK_NULL_HANDLE) {
++    destroy_images_.emplace_back(destroy_submission, eden_hdr_shadow_image_);
++    eden_hdr_shadow_image_ = VK_NULL_HANDLE;
++  }
++  if (eden_hdr_shadow_memory_ != VK_NULL_HANDLE) {
++    destroy_memory_.emplace_back(destroy_submission, eden_hdr_shadow_memory_);
++    eden_hdr_shadow_memory_ = VK_NULL_HANDLE;
++  }
++  eden_hdr_shadow_width_ = eden_hdr_shadow_height_ = 0;
++  eden_hdr_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
++  eden_hdr_shadow_frame_ = UINT64_MAX;
++
++  VkImageCreateInfo image_create_info = {};
++  image_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
++  image_create_info.imageType = VK_IMAGE_TYPE_2D;
++  image_create_info.format = render_target_cache_->GetColorVulkanFormat(
++      xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT);
++  image_create_info.extent = {width, height, 1};
++  image_create_info.mipLevels = 1;
++  image_create_info.arrayLayers = 1;
++  image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
++  image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
++  image_create_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++  image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++  image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++  if (!gpu::vulkan::objects::CreateDedicatedAllocationImage(
++          vulkan_device, image_create_info, gpu::vulkan::objects::MemoryPurpose::kDeviceLocal,
++          eden_hdr_shadow_image_, eden_hdr_shadow_memory_)) {
++    REXGPU_ERROR("eden hdr: failed to create the {}x{} FP16 shadow", width, height);
++    return false;
++  }
++  VkImageViewCreateInfo image_view_create_info = {};
++  image_view_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
++  image_view_create_info.image = eden_hdr_shadow_image_;
++  image_view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
++  image_view_create_info.format = image_create_info.format;
++  image_view_create_info.subresourceRange = gpu::vulkan::objects::BuildSubresourceRange();
++  if (dfn.vkCreateImageView(device, &image_view_create_info, nullptr, &eden_hdr_shadow_view_) !=
++      VK_SUCCESS) {
++    REXGPU_ERROR("eden hdr: failed to create the view of the FP16 shadow");
++    gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyImage, device, eden_hdr_shadow_image_);
++    gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, eden_hdr_shadow_memory_);
++    return false;
++  }
++  eden_hdr_shadow_width_ = width;
++  eden_hdr_shadow_height_ = height;
++  return true;
++}
++
++void VulkanCommandProcessor::EdenHdrReadStats() {
++  // The slot of this frame was last written kMaxFramesInFlight frames ago; opening the frame awaited that one.
++  const u32 slot = static_cast<u32>(frame_current_ % kMaxFramesInFlight);
++  const u64 slot_frame = eden_hdr_stats_slot_frame_[slot];
++  if (eden_hdr_stats_readback_mapping_ && slot_frame != UINT64_MAX &&
++      slot_frame <= frame_completed_) {
++    const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++    if (!(vulkan_device->GetMemoryTypes().host_coherent &
++          (static_cast<u32>(1) << eden_hdr_stats_readback_memory_type_))) {
++      VkMappedMemoryRange memory_range = {};
++      memory_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++      memory_range.memory = eden_hdr_stats_readback_memory_;
++      memory_range.offset = 0;
++      memory_range.size = VK_WHOLE_SIZE;
++      vulkan_device->GetFunctions().vkInvalidateMappedMemoryRanges(vulkan_device->GetDevice(), 1,
++                                                                   &memory_range);
++    }
++    const u32* s = eden_hdr_stats_readback_mapping_ + slot * (kEdenHdrStatsSize / sizeof(u32));
++    ++eden_hdr_acc_frames_;
++    if (eden_hdr_stats_slot_shadow_[slot]) {
++      ++eden_hdr_acc_shadow_frames_;
++    }
++    for (u32 i = 0; i < 8; ++i) {
++      if (i != eden_hdr::kStatMaxNits && i != eden_hdr::kStatMaxNitsSDR) {
++        eden_hdr_acc_[i] += s[i];
++      }
++    }
++    eden_hdr_acc_max_nits_ =
++        std::max(eden_hdr_acc_max_nits_, std::bit_cast<f32>(s[eden_hdr::kStatMaxNits]));
++    eden_hdr_acc_max_nits_sdr_ =
++        std::max(eden_hdr_acc_max_nits_sdr_, std::bit_cast<f32>(s[eden_hdr::kStatMaxNitsSDR]));
++  }
++  eden_hdr_stats_slot_frame_[slot] = UINT64_MAX;
++  static const u64 log_every = [] {
++    const char* e = std::getenv("EDEN_HDR_LOG_EVERY");
++    u64 v = e ? static_cast<u64>(std::strtoull(e, nullptr, 10)) : u64(600);
++    return v ? v : u64(600);
++  }();
++  if (eden_hdr_acc_frames_ >= log_every) {
++    // Same line as the D3D12 backend, to compare. Not logged when there is no shadow by design (no scRGB surface
++    // and no EDEN_HDR_MEASURE): that case is one warning of the presenter and the usual SDR picture.
++    if (eden_hdr::ShadowWanted()) {
++      const f64 pixels = static_cast<f64>(std::max<u64>(eden_hdr_acc_[eden_hdr::kStatPixels], 1));
++      const u64 over = eden_hdr_acc_[eden_hdr::kStatShadowOver1];
++      REXGPU_INFO(
++          "eden hdr stats f{}: {} frames, {} with shadow; shadow >1 in {:.2f}% of pixels, {:.1f}% of those to "
++          "SDR; output above paper white {:.2f}%; max {:.0f} nits (SDR alone {:.0f}); 8-bit == saturate(shadow) "
++          "in {:.1f}% (r/b swapped {:.1f}%); {} merge shadows, {} draws over it shadowed, {} not, {} chain ends",
++          frame_current_, eden_hdr_acc_frames_, eden_hdr_acc_shadow_frames_, 100.0 * over / pixels,
++          over ? 100.0 * eden_hdr_acc_[eden_hdr::kStatOver1ToSDR] / over : 0.0,
++          100.0 * eden_hdr_acc_[eden_hdr::kStatOutAbovePaper] / pixels, eden_hdr_acc_max_nits_,
++          eden_hdr_acc_max_nits_sdr_, 100.0 * eden_hdr_acc_[eden_hdr::kStatMatch] / pixels,
++          100.0 * eden_hdr_acc_[eden_hdr::kStatMatchSwappedRB] / pixels, eden_hdr_shadow_draws_,
++          eden_hdr_overlay_draws_, eden_hdr_overlay_skipped_, eden_hdr_chain_resolves_);
++    }
++    eden_hdr_acc_frames_ = eden_hdr_acc_shadow_frames_ = 0;
++    std::fill(std::begin(eden_hdr_acc_), std::end(eden_hdr_acc_), u64(0));
++    eden_hdr_acc_max_nits_ = eden_hdr_acc_max_nits_sdr_ = 0.0f;
++    eden_hdr_shadow_draws_ = 0;
++    eden_hdr_overlay_draws_ = eden_hdr_overlay_skipped_ = eden_hdr_chain_resolves_ = 0;
++  }
++}
++
+ }  // namespace rex::gpu::vulkan
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index 2d82b3d..cd580a9 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -793,6 +793,61 @@ class VulkanCommandProcessor : public CommandProcessor {
+   SPIRVShaderTranslator::SystemConstants system_constants_;
+ 
+   std::vector<draw_state::MemExportRange> memexport_ranges_;
++
++  // eden (HDR), see gpu/xenos/eden_hdr.h. Vulkan port of the D3D12 prototype.
++  // Nothing of this is created without EDEN_HDR=1.
++  bool EdenHdrInitialize();
++  void EdenHdrShutdown();
++  bool EdenHdrEnsureShadow(u32 width, u32 height);
++  void EdenHdrReadStats();
++  bool eden_hdr_initialized_ = false;
++  bool eden_hdr_failed_ = false;
++  // The shadow: a host-only FP16 image of the size of the host render target of the final merge.
++  VkImage eden_hdr_shadow_image_ = VK_NULL_HANDLE;
++  VkDeviceMemory eden_hdr_shadow_memory_ = VK_NULL_HANDLE;
++  VkImageView eden_hdr_shadow_view_ = VK_NULL_HANDLE;
++  VkImageLayout eden_hdr_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
++  u64 eden_hdr_shadow_submission_ = 0;
++  u32 eden_hdr_shadow_width_ = 0;
++  u32 eden_hdr_shadow_height_ = 0;
++  u64 eden_hdr_shadow_frame_ = UINT64_MAX;
++  u64 eden_hdr_shadow_draws_ = 0;
++  // The render target of the last final merge (RenderTargetKey) and its frame: later draws into it are shadowed too,
++  // until a color resolve from its EDRAM base. Valid region of the shadow: the scissor of the merge.
++  u32 eden_hdr_track_key_ = 0;
++  u32 eden_hdr_track_base_tiles_ = 0;
++  u64 eden_hdr_track_frame_ = UINT64_MAX;
++  u32 eden_hdr_shadow_valid_width_ = 0;
++  u32 eden_hdr_shadow_valid_height_ = 0;
++  u64 eden_hdr_overlay_draws_ = 0;
++  u64 eden_hdr_overlay_skipped_ = 0;
++  u64 eden_hdr_chain_resolves_ = 0;
++  // Compose pass: one set (final, shadow, SDR, output, statistics) per frame in flight.
++  VkDescriptorSetLayout eden_hdr_compose_set_layout_ = VK_NULL_HANDLE;
++  VkDescriptorPool eden_hdr_compose_pool_ = VK_NULL_HANDLE;
++  std::array<VkDescriptorSet, kMaxFramesInFlight> eden_hdr_compose_sets_{};
++  VkPipelineLayout eden_hdr_compose_pipeline_layout_ = VK_NULL_HANDLE;
++  VkPipeline eden_hdr_compose_pipeline_ = VK_NULL_HANDLE;
++  // Statistics: a storage buffer, a zero buffer to clear it and kMaxFramesInFlight readback slots of 256 bytes.
++  static constexpr VkDeviceSize kEdenHdrStatsSize = 256;
++  VkBuffer eden_hdr_stats_buffer_ = VK_NULL_HANDLE;
++  VkDeviceMemory eden_hdr_stats_memory_ = VK_NULL_HANDLE;
++  bool eden_hdr_stats_copied_ = false;
++  VkBuffer eden_hdr_stats_zero_buffer_ = VK_NULL_HANDLE;
++  VkDeviceMemory eden_hdr_stats_zero_memory_ = VK_NULL_HANDLE;
++  VkBuffer eden_hdr_stats_readback_buffer_ = VK_NULL_HANDLE;
++  VkDeviceMemory eden_hdr_stats_readback_memory_ = VK_NULL_HANDLE;
++  u32 eden_hdr_stats_readback_memory_type_ = UINT32_MAX;
++  const u32* eden_hdr_stats_readback_mapping_ = nullptr;
++  u64 eden_hdr_stats_slot_frame_[kMaxFramesInFlight] = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
++  bool eden_hdr_stats_slot_shadow_[kMaxFramesInFlight] = {};
++  f32 eden_hdr_peak_nits_ = 0.0f;
++  // Accumulated statistics for the log (EDEN_HDR_LOG_EVERY frames, default 600).
++  u64 eden_hdr_acc_frames_ = 0;
++  u64 eden_hdr_acc_shadow_frames_ = 0;
++  u64 eden_hdr_acc_[8] = {};
++  f32 eden_hdr_acc_max_nits_ = 0.0f;
++  f32 eden_hdr_acc_max_nits_sdr_ = 0.0f;
+ };
+ 
+ }  // namespace rex::gpu::vulkan
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 388026e..1127493 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1446,6 +1446,25 @@ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
+   *color_attachment_count_out = color_attachment_count;
+ }
+ 
++bool VulkanRenderTargetCache::EdenGetLastUpdateColor0(u32* color0_key_out, u32* color0_base_tiles_out,
++                                                      bool* depth_bound_out) const {
++  if (GetPath() != Path::kHostRenderTargets) {
++    return false;
++  }
++  RenderPassKey key = last_update_render_pass_key_;
++  RenderTarget* const* render_targets = GetLastUpdateAccumulatedRenderTargets();
++  const RenderTarget* color0 = render_targets[1];
++  if (!(key.depth_and_color_used & 0b10) || !color0 ||
++      color0->GetKey().msaa_samples != xenos::MSAASamples::k1X ||
++      key.msaa_samples != xenos::MSAASamples::k1X) {
++    return false;
++  }
++  *color0_key_out = color0->GetKey().key;
++  *color0_base_tiles_out = color0->GetKey().base_tiles;
++  *depth_bound_out = (key.depth_and_color_used & 0b1) && render_targets[0] != nullptr;
++  return true;
++}
++
+ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(RenderPassKey key) {
+   REX_ASSERT(GetPath() == Path::kHostRenderTargets);
+ 
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.h b/src/gpu/xenos/vulkan/render_target_cache.h
+index 54a531a..66acfc8 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -116,6 +116,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+                                          u32* color_attachment_count_out,
+                                          VkRenderingAttachmentInfo* depth_attachment,
+                                          VkRenderingAttachmentInfo* stencil_attachment) const;
++  // eden (HDR): the first color render target the last Update bound for a draw (its RenderTargetKey
++  // and EDRAM base), single-sampled only, and whether a depth buffer is bound with it. Read only; the HDR shadow draw
++  // of the command processor uses it to follow the draws over the final merge.
++  bool EdenGetLastUpdateColor0(u32* color0_key_out, u32* color0_base_tiles_out,
++                               bool* depth_bound_out) const;
+ 
+   /**
+    * Reports whether R16G16_SNORM is used, which covers -1 to 1 rather than the needed -32 to 32.
