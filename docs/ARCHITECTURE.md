@@ -196,8 +196,9 @@ The full list, derived from the code, is in `docs/DEBUG-SWITCHES.md`.
   this binary's jump tables (XenonAnalyse detected 0) and ships the complete runtime (derived from Xenia, BSD-3).
 - **No XenosRecomp:** the game compiles HLSL at run time; the SDK translates the Xenos microcode on the fly.
 - **Controller mode, not Kinect** (decided 2026-11-19). The Kinect imports remain stubs.
-- **Target is Linux (CachyOS), not Windows.** The build is x86_64 and is done on the build machine; in the original
-  setup the ARM Mac (capped at 6 GB) only did the codegen.
+- **Main target is Linux (CachyOS).** The build is x86_64 and is done on the build machine; in the original
+  setup the ARM Mac (capped at 6 GB) only did the codegen. A Windows build (Vulkan or D3D12) also runs on the
+  developer's Windows PC since 2026-11-25, but its scripts are not published yet.
 - **`.eh_frame_hdr` post-step:** the SDK expects lld 20; with lld 21 and `-mcmodel=large` the table ends up unsorted and
   exceptions are not caught. It is re-sorted after linking instead of downgrading (lld 20 was not tested).
 - **Gyro as a velocity added to the stick:** the game's stick drives reticle velocity, so the angular velocity is added

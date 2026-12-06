@@ -1,4 +1,6 @@
-# Child of Eden — static recompilation for Linux
+# Child of Eden — static recompilation for Linux and Windows
+
+[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/3034-child-of-eden/)
 
 > **Current stage: bug hunting — help wanted.** The game boots and is playable, and the first two archives (Matrix and
 > Evolution) have been played from start to finish by a person on a ROG Ally. The other archives still have problems that only show up when a
@@ -7,7 +9,8 @@
 > [open an issue](../../issues) with the archive, what you saw, your GPU/driver and the `logs/` file of that session —
 > or send a pull request. Do not attach game files, recompiled binaries or long gameplay captures.
 
-An unofficial static recompilation of **Child of Eden** (Xbox 360, 2011) into a native Linux x86_64 executable.
+An unofficial static recompilation of **Child of Eden** (Xbox 360, 2011) into a native x86_64 executable
+for Linux (it also runs on Windows; see Status).
 The game's PowerPC code is translated to C++ with [rexglue-sdk](https://github.com/rexglue/rexglue-sdk) and built
 against its Xenia-derived runtime, which renders with Vulkan. No emulator runs at play time.
 
@@ -29,6 +32,11 @@ Measured on the development machines (an x86_64 Linux PC with a Radeon RX 9070 X
   the test bot **with debug cheats** (invincibility and auto-aim).
 - **Matrix and Evolution have been completed by a person** on a ROG Ally (2026-12-03). The other four archives have
   not been played end to end by a person yet.
+- **Windows: runs on the developer's Windows PC** (NVIDIA GPU), with Vulkan or D3D12. It is built from the same
+  recompiled code and patches plus Windows-specific changes. Verified there: boot, and Evolution with the memexport
+  readback on at 60 fps without a crash (Vulkan, 2026-11-26). Limits: the Windows build scripts, the Windows-specific
+  changes and the launcher are **not in this repository yet** (the build instructions below are Linux only), there is
+  no Windows package, and it has had far less play time than the Linux build.
 - Playtested on a ROG Ally. A fix for 30 fps drops on battery was verified there. Known issue: on battery the frame
   rate drops when the final boss of Evolution fills the screen; it is a GPU limit (see `docs/DEVLOG.md`, 2026-12-03).
 - Controller mode only. Kinect is not supported in the playable package (Kinect imports are stubs).
