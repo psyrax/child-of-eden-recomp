@@ -6,6 +6,36 @@ Paths and script names were mapped to this repository's layout; commit hashes me
 private development history and the local SDK working tree, and do not resolve here. Screenshots, videos and logs
 cited as evidence are not published. For the current state see [ARCHITECTURE.md](ARCHITECTURE.md).
 
+# 2026-12-04/05: batched memexport readback copies (patch 0008) and hooks split by topic
+
+- **Cost of the phoenix, measured on the GPU.** A per-pass GPU timestamp diagnostic (kept out of this repository)
+  showed the final boss of Evolution at 21–22 ms of GPU time per frame on the integrated Radeon 740M, against
+  15.2 ms for the rest of the level, and the memexport readback as the largest single item: the boss issues ~52
+  exports per frame, ~45 of them repeat a range already exported that frame, and each one copied its whole range
+  (256 KB–2.5 MB). About 48 MB copied per frame.
+- **Patch 0008** queues those copies and issues one per destination buffer; the queue is flushed before any upload or
+  resolve into shared memory and when the submission is closed. About 4 MB per frame. `EDEN_MEMEXPORT_BATCH=0`
+  restores the old path.
+- Runs with this repository's scripts on the 740M (boss section, two minutes):
+
+  | Run | What | fps |
+  |---|---|---|
+  | before | patches 0001–0007 | 53–54 |
+  | pub10 | 0008, cold shader cache (pipelines compiled during the boss) | 53.9 / 54.6 |
+  | pub11 | 0008, warm cache | 57.9 |
+  | pub13 | 0008 + hooks split by topic | 57.6 / 57.7 |
+  | pub12 | `EDEN_MEMEXPORT_BATCH=0` | crash (SIGSEGV in `sub_82DEA568`) |
+
+  pub12 crashed with the same signature seen in November with the readback on in other levels; it is an old risk of
+  the per-export path, seen in Evolution for the first time, not something 0008 introduces.
+- **ROG Ally, on AC power,** with 0008: 60.0 fps for 10 minutes of Evolution, GPU ~65 % busy and mostly at 800 MHz.
+  **Not verified:** the same test on battery, which is where the drops were reported, and which stage was on screen
+  (the handheld logs do not record it).
+- **Hooks split by topic.** `game/src/eden_hooks.cpp` became `eden_player.cpp` (cheats and bot), `eden_levels.cpp`,
+  `eden_gpu.cpp`, `eden_video.cpp`, `eden_audio_xma.cpp`, `eden_vr.cpp` and `eden_kinect.cpp`, with shared helpers in
+  `eden_common.h` and `eden_names.h`, which gives each hooked `sub_XXXXXXXX` a readable name with the evidence for it.
+  No behavior change intended; pub13 above is the check.
+
 # 2026-12-03: frame drops on the Evolution final boss (the phoenix) are a GPU limit
 
 - Report from the handheld, on battery: frame drops when the phoenix flies close to the camera.
