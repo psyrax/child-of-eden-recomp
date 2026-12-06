@@ -2,12 +2,14 @@
 
 [![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/3034-child-of-eden/)
 
-> **Current stage: bug hunting — help wanted.** The game boots and is playable, and the first two archives (Matrix and
-> Evolution) have been played from start to finish by a person on a ROG Ally. The other archives still have problems that only show up when a
-> person plays them (the first one found this way, hits from projectiles coming from outside the view in Evolution,
-> is fixed by patch 0006). If you build this with your own copy of the game and find a bug, please
-> [open an issue](../../issues) with the archive, what you saw, your GPU/driver and the `logs/` file of that session —
-> or send a pull request. Do not attach game files, recompiled binaries or long gameplay captures.
+![Status: playable, work in progress](https://img.shields.io/badge/status-playable%20%C2%B7%20work%20in%20progress-yellow)
+
+> **Status: playable, work in progress.** The game boots and can be played from start to finish with a controller,
+> and the first two archives (Matrix and Evolution) have been completed by a person on a ROG Ally. It is not finished:
+> four archives still lack a human playthrough, some problems only show up when a person plays, and parts of the
+> runtime are still being tuned (see [TODO](#todo)). If you build this with your own copy of the game and find a bug,
+> please [open an issue](../../issues) with the archive, what you saw, your GPU/driver and the `logs/` file of that
+> session, or send a pull request. Do not attach game files, recompiled binaries or long gameplay captures.
 
 An unofficial static recompilation of **Child of Eden** (Xbox 360, 2011) into a native x86_64 executable
 for Linux (it also runs on Windows; see Status).
@@ -38,7 +40,9 @@ Measured on the development machines (an x86_64 Linux PC with a Radeon RX 9070 X
   changes and the launcher are **not in this repository yet** (the build instructions below are Linux only), there is
   no Windows package, and it has had far less play time than the Linux build.
 - Playtested on a ROG Ally. A fix for 30 fps drops on battery was verified there. Known issue: on battery the frame
-  rate drops when the final boss of Evolution fills the screen; it is a GPU limit (see `docs/DEVLOG.md`, 2026-12-03).
+  rate drops when the final boss of Evolution fills the screen; it is mostly a GPU limit (see `docs/DEVLOG.md`,
+  2026-12-03). Patch 0008 cut the biggest cost there (from 53–54 to about 58 fps on an integrated Radeon 740M, 60 fps on
+  the Ally on AC power); the test on battery is still pending.
 - Controller mode only. Kinect is not supported in the playable package (Kinect imports are stubs).
 - In-game settings menu (hold START for about a second) in English, Spanish, French, German, Italian, Portuguese
   and Japanese; the translations have not been reviewed by native speakers.
@@ -50,6 +54,29 @@ Only the "USA, Europe" disc release was used (hashes in [docs/FEASIBILITY.md](do
 releases are untested and the function addresses in `game/` may not match them.
 
 Known problems and design decisions are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## TODO
+
+The full list, with the reason for each item, is in the [wiki](../../wiki/TODO). In short:
+
+- [ ] A person plays Beauty, Passion, Journey and Hope end to end (so far only the bot did, with cheats).
+- [ ] Evolution final boss on a ROG Ally **on battery** with patch 0008.
+- [ ] The remaining GPU cost of the Evolution final boss (an FP16 post-process pass at 320 px, about 1.8 ms on the
+      740M), if battery play still drops frames.
+- [ ] Windows: publish the build scripts, the Windows-specific runtime changes and the launcher; make a package.
+- [ ] HDR output (D3D12 and Vulkan prototypes exist, off by default and not in this repository yet): review on a real
+      HDR monitor, then publish.
+- [ ] Gyro aiming on the ROG Ally (InputPlumber exposes the controller without the sensor).
+- [ ] Find the cause of the single 26–60 ms stutter around second 169 of Matrix.
+- [ ] Review the settings-menu translations with native speakers.
+- [ ] VR: test on a physical Meta Quest 2 (only a simulated headset so far).
+- [ ] Rebase the patch series when rexglue-sdk publishes a newer release.
+
+## Releases
+
+Releases are source-only snapshots of this repository (scripts, patches, hooks and docs). There are no binary
+releases and there will not be: the build output contains game code and data.
+See [Releases](../../releases).
 
 ## How it works
 
@@ -136,6 +163,7 @@ The debug environment variables are listed in [docs/DEBUG-SWITCHES.md](docs/DEBU
 - [docs/FEASIBILITY.md](docs/FEASIBILITY.md) — the original feasibility study (engine, middleware, imports, tool comparison).
 - [docs/analysis/](docs/analysis/) — dated investigations: exception tables, thread exit, GPU startup, XMA audio, VR stages.
 - [docs/DEVLOG.md](docs/DEVLOG.md) — the complete engineering log, including what did not work.
+- [Wiki](../../wiki) — project history iteration by iteration, and the TODO list.
 
 ## AI disclosure
 
