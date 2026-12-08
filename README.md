@@ -1,4 +1,4 @@
-# Child of Eden — static recompilation for Linux and Windows
+# Child of Eden — static recompilation for Linux, Windows and Xbox Series X|S
 
 [![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/3034-child-of-eden/)
 
@@ -12,7 +12,7 @@
 > session, or send a pull request. Do not attach game files, recompiled binaries or long gameplay captures.
 
 An unofficial static recompilation of **Child of Eden** (Xbox 360, 2011) into a native x86_64 executable
-for Linux (it also runs on Windows; see Status).
+for **Linux**, **Windows** and **Xbox Series X|S** (Developer Mode); see [Platforms](#platforms).
 The game's PowerPC code is translated to C++ with [rexglue-sdk](https://github.com/rexglue/rexglue-sdk) and built
 against its Xenia-derived runtime, which renders with Vulkan. No emulator runs at play time.
 
@@ -23,6 +23,14 @@ the output of the build — the recompiled executable and the package around it 
 **must not be redistributed**. There are no binary releases, for the same reason.
 
 This project is not affiliated with or endorsed by Q Entertainment, Ubisoft or Microsoft.
+
+## Platforms
+
+| Platform | State | How it is built | Notes |
+|---|---|---|---|
+| **Linux** x86_64 (PC, ROG Ally) | Playable; the main target | Container build in this repo ([Build](#build)) | Most play time; Matrix and Evolution completed by a person on a ROG Ally |
+| **Windows** x86_64 | Runs (Vulkan or D3D12) | Same code and patch series; Windows build scripts not published yet | Tested on one PC with an NVIDIA GPU; less play time than Linux |
+| **Xbox Series X\|S** (Developer Mode) | Plays on a Series X | Sideloaded UWP package: `patches/xbox-uwp/`, `tools/xbox/` | 1280x720; Series S not tested yet; see [docs/xbox.md](docs/xbox.md) |
 
 ## Status
 
