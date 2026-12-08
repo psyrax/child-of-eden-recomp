@@ -1,0 +1,25 @@
+D3D12: no pipeline library on UWP, it removes the device on the Xbox Series X
+
+Console, 2026-12-07: CreatePipelineLibrary returned 0x887A0005 and the title aborted with
+'Graphics device lost'. The desktop build keeps the library.
+
+ src/gpu/xenos/d3d12/pipeline_cache.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/gpu/xenos/d3d12/pipeline_cache.cpp b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+index 134af45..086def2 100644
+--- a/src/gpu/xenos/d3d12/pipeline_cache.cpp
++++ b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+@@ -720,6 +720,12 @@ void PipelineCache::OpenPipelineLibrary(const std::filesystem::path& path) {
+   pipeline_library_unsaved_ = 0;
+   pipeline_library_saved_ticks_ = rex::Clock::GetHostTickCount();
+   pipeline_library_loaded_.store(0, std::memory_order_relaxed);
++#if REX_PLATFORM_UWP
++  // On the Xbox Series X in Dev Mode, CreatePipelineLibrary removes the device (0x887A0005,
++  // 2026-12-07, then "Graphics device lost"). Not used on UWP.
++  REXGPU_INFO("Pipeline library: not used on UWP");
++  return;
++#endif
+   Microsoft::WRL::ComPtr<ID3D12Device1> device;
+   if (FAILED(command_processor_.GetD3D12Provider().GetDevice()->QueryInterface(
+           IID_PPV_ARGS(&device)))) {

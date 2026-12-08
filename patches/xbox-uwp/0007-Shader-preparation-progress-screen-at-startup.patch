@@ -1,0 +1,265 @@
+Shader preparation progress screen at startup
+
+The D3D12 storage load already creates every stored pipeline before the title draws, with a black
+screen meanwhile. It now reports total and created pipelines (rex::GetShaderPreparationProgress, in
+rexbase), and the UI shows a centered ImGui dialog, 'Preparing shaders: N / M' with a bar, that
+closes itself when preparation ends.
+
+ include/rex/shader_progress.h          | 30 +++++++++++++
+ src/base/CMakeLists.txt                |  1 +
+ src/base/shader_progress.cpp           | 10 +++++
+ src/gpu/xenos/d3d12/pipeline_cache.cpp | 33 ++++++++++++--
+ src/ui/ui_state.h                      |  2 +
+ src/ui/ui_system.cpp                   | 60 ++++++++++++++++++++++++++
+ 6 files changed, 132 insertions(+), 4 deletions(-)
+ create mode 100644 include/rex/shader_progress.h
+ create mode 100644 src/base/shader_progress.cpp
+
+diff --git a/include/rex/shader_progress.h b/include/rex/shader_progress.h
+new file mode 100644
+index 0000000..e255ee0
+--- /dev/null
++++ b/include/rex/shader_progress.h
+@@ -0,0 +1,30 @@
++/**
++ * @file        rex/shader_progress.h
++ *
++ * @brief       Progress of the shader and pipeline preparation at startup, shared by the GPU
++ *              backends (which fill it) and the UI (which shows it).
++ */
++
++#pragma once
++
++#include <atomic>
++
++#include <rex/platform.h>
++#include <rex/types.h>
++
++namespace rex {
++
++/**
++ * Stored shaders are translated and stored pipelines created before the title draws. While that
++ * runs, active is true; total and done count pipelines (both 0 while shaders are translated).
++ */
++struct ShaderPreparationProgress {
++  std::atomic<bool> active{false};
++  std::atomic<u32> total{0};
++  std::atomic<u32> done{0};
++};
++
++/** Returns the process wide progress. Any thread. */
++REX_API ShaderPreparationProgress& GetShaderPreparationProgress();
++
++}  // namespace rex
+diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
+index ada2fcf..87ffeee 100644
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -26,6 +26,7 @@ target_sources(
+           module_group.cpp
+           path.cpp
+           path_settings.cpp
++          shader_progress.cpp
+           process_control.cpp
+           driver_context.cpp
+           driver_select.cpp
+diff --git a/src/base/shader_progress.cpp b/src/base/shader_progress.cpp
+new file mode 100644
+index 0000000..de6adfa
+--- /dev/null
++++ b/src/base/shader_progress.cpp
+@@ -0,0 +1,10 @@
++#include <rex/shader_progress.h>
++
++namespace rex {
++
++ShaderPreparationProgress& GetShaderPreparationProgress() {
++  static ShaderPreparationProgress progress;
++  return progress;
++}
++
++}  // namespace rex
+diff --git a/src/gpu/xenos/d3d12/pipeline_cache.cpp b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+index f002077..0c9675a 100644
+--- a/src/gpu/xenos/d3d12/pipeline_cache.cpp
++++ b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include <format>
+ 
++#include <rex/shader_progress.h>
+ #include <rex/assert.h>
+ #include <rex/chrono.h>
+ #include <rex/platform/perf.h>
+@@ -228,6 +229,16 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+                                             bool blocking) {
+   ShutdownShaderStorage();
+ 
++  // The UI shows a progress screen while stored shaders and pipelines are prepared.
++  ShaderPreparationProgress& progress = GetShaderPreparationProgress();
++  progress.total.store(0, std::memory_order_relaxed);
++  progress.done.store(0, std::memory_order_relaxed);
++  progress.active.store(true, std::memory_order_release);
++  struct ProgressEnd {
++    ShaderPreparationProgress& progress;
++    ~ProgressEnd() { progress.active.store(false, std::memory_order_release); }
++  } progress_end{progress};
++
+   auto shader_storage_root = cache_root / "shaders";
+   // Shareable files can move between hosts, host PSO blobs belong in shaders/local/.
+   auto shader_storage_shareable_root = shader_storage_root / "shareable";
+@@ -500,6 +511,8 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+ 
+   if (!pipeline_stored_descriptions.empty()) {
+     u64 pipeline_creation_start = rex::Clock::GetHostTickCount();
++    progress.total.store(static_cast<u32>(pipeline_stored_descriptions.size()),
++                         std::memory_order_relaxed);
+ 
+     size_t creation_thread_original_count = creation_threads_.size();
+     size_t creation_thread_needed_count =
+@@ -620,6 +633,8 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+       }
+       ++pipelines_created;
+     }
++    // Descriptions whose shaders are missing were skipped: the total is what was queued.
++    progress.total.store(static_cast<u32>(pipelines_created), std::memory_order_relaxed);
+ 
+     if (!creation_threads_.empty()) {
+       CreateQueuedPipelinesOnProcessorThread();
+@@ -2913,6 +2928,12 @@ void PipelineCache::CreationThread(size_t thread_index) {
+       pipeline_to_create->state.store(CreateD3D12Pipeline(runtime_description),
+                                       std::memory_order_release);
+     }
++    {
++      ShaderPreparationProgress& created = GetShaderPreparationProgress();
++      if (created.active.load(std::memory_order_acquire)) {
++        created.done.fetch_add(1, std::memory_order_relaxed);
++      }
++    }
+ 
+     {
+       std::lock_guard<std::mutex> lock(creation_request_lock_);
+@@ -2934,12 +2955,16 @@ void PipelineCache::CreateQueuedPipelinesOnProcessorThread() {
+       creation_queue_.pop();
+     }
+     PipelineRuntimeDescription runtime_description;
+-    if (!PrepareRuntimeDescriptionForQueuedCreation(pipeline_to_create, runtime_description)) {
++    if (PrepareRuntimeDescriptionForQueuedCreation(pipeline_to_create, runtime_description)) {
++      pipeline_to_create->state.store(CreateD3D12Pipeline(runtime_description),
++                                      std::memory_order_release);
++    } else {
+       pipeline_to_create->state.store(nullptr, std::memory_order_release);
+-      continue;
+     }
+-    pipeline_to_create->state.store(CreateD3D12Pipeline(runtime_description),
+-                                    std::memory_order_release);
++    ShaderPreparationProgress& created = GetShaderPreparationProgress();
++    if (created.active.load(std::memory_order_acquire)) {
++      created.done.fetch_add(1, std::memory_order_relaxed);
++    }
+   }
+ }
+ 
+diff --git a/src/ui/ui_state.h b/src/ui/ui_state.h
+index ce939bd..db646b0 100644
+--- a/src/ui/ui_state.h
++++ b/src/ui/ui_state.h
+@@ -81,6 +81,8 @@ struct UISystem::State {
+   std::atomic<bool> stopped{false};
+   std::atomic<bool> quit{false};
+   std::atomic<u32> dialog_count{0};
++  /** The shader preparation progress dialog is open (set when added, cleared on close). */
++  std::atomic<bool> shader_progress_open{false};
+   std::atomic<u32> overlay_visible_count{0};
+ 
+   std::mutex post_mutex;
+diff --git a/src/ui/ui_system.cpp b/src/ui/ui_system.cpp
+index 93ee2bd..25ac3be 100644
+--- a/src/ui/ui_system.cpp
++++ b/src/ui/ui_system.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <rex/apu/audio_system.h>
+ #include <rex/path_settings.h>
++#include <rex/shader_progress.h>
+ #include <rex/gpu/graphics_system.h>
+ #include <rex/hid/input_system.h>
+ #include <rex/logging/log_category.h>
+@@ -26,6 +27,8 @@
+ #include "ui/ui_state.h"
+ #include "ui/video_mode.h"
+ 
++#include <imgui.h>
++
+ namespace rex::ui {
+ 
+ namespace {
+@@ -482,11 +485,68 @@ bool UISystem::HasDialogs() const {
+   return state_->dialog_count.load(std::memory_order_relaxed) != 0;
+ }
+ 
++namespace {
++
++/**
++ * Shown while stored shaders and pipelines are prepared at startup (the title waits meanwhile):
++ * "Preparing shaders" and a bar with the pipelines created. Closes itself when preparation ends.
++ */
++class ShaderProgressDialog final : public ui::DialogBase {
++ public:
++  explicit ShaderProgressDialog(std::atomic<bool>& open) : open_(open) {}
++
++  bool Draw(ImGuiIO& io) override {
++    const ShaderPreparationProgress& progress = GetShaderPreparationProgress();
++    if (!progress.active.load(std::memory_order_acquire)) {
++      return false;
++    }
++    const u32 total = progress.total.load(std::memory_order_relaxed);
++    const u32 done = std::min(progress.done.load(std::memory_order_relaxed), total);
++    const ImVec2 size(io.DisplaySize.x * 0.5f, 0.0f);
++    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
++                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
++    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
++    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
++                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav |
++                                   ImGuiWindowFlags_NoFocusOnAppearing |
++                                   ImGuiWindowFlags_AlwaysAutoResize;
++    if (ImGui::Begin("##shader_progress", nullptr, flags)) {
++      if (total == 0) {
++        ImGui::TextUnformatted("Preparing shaders...");
++        ImGui::ProgressBar(-1.0f * static_cast<f32>(ImGui::GetTime()), ImVec2(-1.0f, 0.0f), "");
++      } else {
++        ImGui::Text("Preparing shaders: %u / %u", done, total);
++        ImGui::ProgressBar(static_cast<f32>(done) / static_cast<f32>(total), ImVec2(-1.0f, 0.0f));
++      }
++      ImGui::TextDisabled("Only after an update or the first time; next starts are faster.");
++    }
++    ImGui::End();
++    return true;
++  }
++
++  void OnClose() override { open_.store(false, std::memory_order_release); }
++
++ private:
++  std::atomic<bool>& open_;
++};
++
++}  // namespace
++
+ void UISystem::DrawOverlays(IOverlayRenderer& renderer) {
+   State& s = *state_;
+   if (s.stopping.load()) {
+     return;
+   }
++  if (GetShaderPreparationProgress().active.load(std::memory_order_acquire) &&
++      !s.shader_progress_open.exchange(true)) {
++    (void)RunSynchronous([&s] {
++      if (s.imgui) {
++        s.imgui->AddDialog(std::make_unique<ShaderProgressDialog>(s.shader_progress_open));
++      } else {
++        s.shader_progress_open.store(false);
++      }
++    });
++  }
+   // Pad menu: START held opens the settings overlay, a START tap closes it. Runs once per
+   // presented frame on the present thread.
+   rex::hid::PadState pad;

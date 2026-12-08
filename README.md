@@ -47,6 +47,9 @@ Measured on the development machines (an x86_64 Linux PC with a Radeon RX 9070 X
 - In-game settings menu (hold START for about a second) in English, Spanish, French, German, Italian, Portuguese
   and Japanese; the translations have not been reviewed by native speakers.
 - Gyro aiming is implemented but was only tested with a virtual controller.
+- **Xbox Series X|S in Developer Mode: plays on a Series X** (2026-12-08), as a sideloaded UWP package built from
+  the same code plus the patches in `patches/xbox-uwp/`. 1280x720, shaders compiled behind a progress screen at each
+  start; HDR on the console is in progress. See [docs/xbox.md](docs/xbox.md).
 - **VR is an experiment** (`docs/analysis/vr-*.md`): OpenXR output and streaming to a Meta Quest 2 through WiVRn
   were exercised only against Monado's simulated headset, never on a physical headset.
 
@@ -70,6 +73,7 @@ The full list, with the reason for each item, is in the [wiki](../../wiki/TODO).
 - [ ] Find the cause of the single 26–60 ms stutter around second 169 of Matrix.
 - [ ] Review the settings-menu translations with native speakers.
 - [ ] VR: test on a physical Meta Quest 2 (only a simulated headset so far).
+- [ ] Xbox: switch the TV to HDR from the app (the console reports no SMPTE 2084 mode at 4K 59.94 Hz); try a Series S.
 - [ ] Rebase the patch series when rexglue-sdk publishes a newer release.
 
 ## Releases
@@ -147,12 +151,14 @@ The debug environment variables are listed in [docs/DEBUG-SWITCHES.md](docs/DEBU
 |---|---|
 | `game/` | Codegen manifest, CMake project and `src/eden_*.cpp` (our hooks, split by topic: bot cheats, D3D wait, VR experiments; readable names of the game functions in `src/eden_names.h`) |
 | `patches/sdk/` | Our changes to rexglue-sdk v0.11.0, as a patch series (see [patches/README.md](patches/README.md)) |
+| `patches/xbox-uwp/` | The Xbox Series X\|S (Developer Mode) UWP port, on top of `patches/sdk/` |
 | `patches/gamescope/` | A gamescope fix needed to record video through PipeWire |
 | `tools/extract`, `tools/analysis` | Disc extraction and static-analysis helpers for the executable |
 | `tools/build`, `tools/package` | SDK setup, codegen, build, packaging and the `play.sh` launcher |
 | `tools/test`, `tools/profile` | Headless test harness, bot actions, profiling and power measurement |
 | `tools/handheld` | Updating and testing an install on a handheld over ssh |
 | `tools/vr` | Experimental OpenXR / WiVRn scripts |
+| `tools/xbox` | Xbox port: Windows build, package, Device Portal deploy and console scripts, and the UWP API audit |
 | `containers/` | Dockerfiles for the build, test, capture and VR images |
 | `docs/` | Architecture, feasibility study, analyses and the full development log |
 | `VERSIONS.md` | Pinned upstream sources |
@@ -161,6 +167,7 @@ The debug environment variables are listed in [docs/DEBUG-SWITCHES.md](docs/DEBU
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how the pieces fit, design decisions, known problems.
 - [docs/FEASIBILITY.md](docs/FEASIBILITY.md) — the original feasibility study (engine, middleware, imports, tool comparison).
+- [docs/xbox.md](docs/xbox.md) — the Xbox Series X|S (Developer Mode) port: status, patches, build and deploy.
 - [docs/analysis/](docs/analysis/) — dated investigations: exception tables, thread exit, GPU startup, XMA audio, VR stages.
 - [docs/DEVLOG.md](docs/DEVLOG.md) — the complete engineering log, including what did not work.
 - [Wiki](../../wiki) — project history iteration by iteration, and the TODO list.

@@ -29,6 +29,13 @@ patches only touch `src/gpu/xenos/d3d12/` and `host/d3d12/`, so the Linux build 
 
 The reasoning and measurements behind each change are in `docs/ARCHITECTURE.md` and `docs/DEVLOG.md`.
 
+## `xbox-uwp/` — Xbox Series X|S (Developer Mode) port
+
+Fifteen patches applied after `sdk/0001-0016`: the `REXGLUE_UWP` build option, the UWP
+CoreWindow, XAudio2 and Windows.Gaming.Input back ends, the shader progress screen, the console workarounds and
+HDR10 mode selection. Apply them in order with `git apply --ignore-whitespace`. What each one does, and how to build,
+package and deploy, is in [docs/xbox.md](../docs/xbox.md).
+
 ## `gamescope/`
 
 `gamescope-pipewire-enter.patch` adds `pw_loop_enter`/`pw_loop_leave` around gamescope's PipeWire loop. Without

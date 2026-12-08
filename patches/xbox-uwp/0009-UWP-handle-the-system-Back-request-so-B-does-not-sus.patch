@@ -1,0 +1,27 @@
+UWP: handle the system Back request so B does not suspend the app on Xbox
+
+On the console B is the system Back button; unhandled, the shell sends the app to the background
+and suspends it. Logged 2026-12-07: 'entered background', 'suspending' right after B (Euphoria),
+memory 2.7 of 5.1 GB. The title reads B through the pad, so the request is marked handled.
+
+ src/app/uwp_entry.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/app/uwp_entry.cpp b/src/app/uwp_entry.cpp
+index 62e40b8..bcdf05a 100644
+--- a/src/app/uwp_entry.cpp
++++ b/src/app/uwp_entry.cpp
+@@ -138,7 +138,12 @@ struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFramewo
+     view.Activated([](const auto&, const auto&) { wuc::CoreWindow::GetForCurrentThread().Activate(); });
+   }
+ 
+-  void SetWindow(const wuc::CoreWindow&) {}
++  void SetWindow(const wuc::CoreWindow&) {
++    // On Xbox, B is the system Back button: unhandled, it sends the app to the background and the
++    // system suspends it (seen 2026-12-07, B to trigger Euphoria). The title reads B itself.
++    wuc::SystemNavigationManager::GetForCurrentView().BackRequested(
++        [](const auto&, const wuc::BackRequestedEventArgs& args) { args.Handled(true); });
++  }
+ 
+   void Load(const winrt::hstring&) {}
+ 

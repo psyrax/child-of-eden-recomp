@@ -6,6 +6,36 @@ Paths and script names were mapped to this repository's layout; commit hashes me
 private development history and the local SDK working tree, and do not resolve here. Screenshots, videos and logs
 cited as evidence are not published. For the current state see [ARCHITECTURE.md](ARCHITECTURE.md).
 
+# 2026-12-06/08: Xbox Series X|S port (UWP, Developer Mode; patches xbox-uwp 0001-0015)
+
+- **Why.** To see whether the recompiled game, which already ran on Windows with D3D12, could run as a UWP app on
+  an Xbox in Developer Mode, where the app partition only allows the APIs in `WindowsApp.lib`.
+- **API audit first.** The static imports of every binary of the desktop build were crossed with the UWP
+  supported-API list (`tools/xbox/uwp_api_audit.py`): 190 imports outside the list, most of them from SDL3. The UWP
+  build drops SDL3, Vulkan and glslang and replaces them with CoreWindow, XAudio2 and Windows.Gaming.Input back ends
+  (0001-0003); what remained outside the list was shimmed (`CreateFile2`, `GetFileSizeEx`, Fiber `Ex` variants).
+  The UWP build has 2 imports outside the list (OLEAUT32 ordinals 200/201). Reports in
+  `docs/analysis/xbox-uwp-audit/`.
+- **Windows first.** The UWP package ran on Windows 11 with D3D12 at 59.9 fps in a level before touching the console.
+- **On the console.** It plays on a Series X: 1280x720, commit 2.2-2.9 GB, about 430 of 512 MB of GPU dedicated
+  memory. What broke there and how it was worked around:
+  - the app type resets to "App" (1 GB limit) on every deploy and the game aborts creating its 512 MB buffer: set
+    it to "Game" in Dev Home after each install;
+  - `ID3D12PipelineLibrary` removes the D3D12 device (`0x887A0005`): compiled out on UWP (0012), so the 520
+    pipelines are compiled at every start, about 30 s behind a progress screen (0007), from a shader cache the test
+    bot fills on the PC without anyone playing;
+  - resolution scale 2 crashes the console GPU driver: fixed at 1 (0013);
+  - `UpdateTileMappings` breaks into the debugger in the console driver: `tiled_shared_memory = false`;
+  - the system Back request (B) suspended the app: handled (0009).
+- **HDR, not yet.** The HDR10 swap chain (`R10G10B10A2`, `G2084_NONE_P2020`) works, but the TV does not switch to
+  HDR: the app must request an SMPTE 2084 mode with `HdmiDisplayInformation`, and the console reports none at
+  3840x2160 59.94 Hz although the TV accepts HDR10 there (0014-0015 log every mode and fall back).
+- **Verified for this repository.** `patches/sdk/0001-0016` and then `patches/xbox-uwp/0001-0015` apply cleanly to
+  a clean v0.11.0 checkout, and the result matches the SDK tree the console builds were made from. The console
+  scripts take the console address from `EDEN_XBOX_CONSOLE` instead of a fixed address.
+- **Not yet.** Series S; a sharper upscale to 4K; stutter counts from the console logs; the desktop Windows build
+  scripts the Xbox build depends on (for `project\generated`) are still not in this repository.
+
 # 2026-12-06: one patch series for Linux and Windows; HDR output (patches 0009-0016)
 
 - **Why.** The Windows build had been carrying its own patches on top of the public series (D3D12 diagnostics, the

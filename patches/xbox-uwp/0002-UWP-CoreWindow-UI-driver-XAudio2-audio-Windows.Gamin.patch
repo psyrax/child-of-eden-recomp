@@ -1,0 +1,1568 @@
+UWP: CoreWindow UI driver, XAudio2 audio, Windows.Gaming.Input pads, CoreApplication entry
+
+- rexui-uwp: CoreWindow events (resize, focus, visibility, close, keys, pointer,
+  wheel) delivered from WaitEvents; NativeWindow kCoreWindow for the presenter.
+- rexapu-xaudio2: one float source voice, three 512-frame buffers refilled by a
+  feeder thread from the AudioFill callback.
+- rexhid-wgi: Windows.Gaming.Input gamepads in stable slots, XInput units.
+- REX_DETAIL_ENTRY_POINTS on UWP runs the title inside CoreApplication::Run.
+- Default drivers per platform: uwp / xaudio2 / wgi on UWP, sdl3 elsewhere.
+
+ cmake/rexglue_export_targets.cmake       |   1 +
+ cmake/rexglue_target.cmake               |   6 +
+ include/rex/app/app.h                    |  23 +-
+ include/rex/apu/audio_system.h           |   2 +-
+ include/rex/hid/input_system.h           |   2 +-
+ include/rex/platform.h                   |  15 +
+ include/rex/ui/ui_system.h               |   2 +-
+ src/app/CMakeLists.txt                   |   3 +
+ src/app/uwp_entry.cpp                    |  62 +++
+ src/apu/CMakeLists.txt                   |   3 +
+ src/apu/xaudio2/CMakeLists.txt           |  13 +
+ src/apu/xaudio2/xaudio2_audio_driver.cpp | 224 +++++++++
+ src/hid/CMakeLists.txt                   |   3 +
+ src/hid/wgi/CMakeLists.txt               |  13 +
+ src/hid/wgi/wgi_input_driver.cpp         | 286 +++++++++++
+ src/ui/CMakeLists.txt                    |   3 +
+ src/ui/uwp/CMakeLists.txt                |  14 +
+ src/ui/uwp/uwp_ui_driver.cpp             | 602 +++++++++++++++++++++++
+ src/ui/uwp/uwp_ui_driver.h               |  83 ++++
+ 19 files changed, 1356 insertions(+), 4 deletions(-)
+ create mode 100644 src/app/uwp_entry.cpp
+ create mode 100644 src/apu/xaudio2/CMakeLists.txt
+ create mode 100644 src/apu/xaudio2/xaudio2_audio_driver.cpp
+ create mode 100644 src/hid/wgi/CMakeLists.txt
+ create mode 100644 src/hid/wgi/wgi_input_driver.cpp
+ create mode 100644 src/ui/uwp/CMakeLists.txt
+ create mode 100644 src/ui/uwp/uwp_ui_driver.cpp
+ create mode 100644 src/ui/uwp/uwp_ui_driver.h
+
+diff --git a/cmake/rexglue_export_targets.cmake b/cmake/rexglue_export_targets.cmake
+index a9094b0..be165d5 100644
+--- a/cmake/rexglue_export_targets.cmake
++++ b/cmake/rexglue_export_targets.cmake
+@@ -36,6 +36,7 @@ set(REXGLUE_MODULE_TARGETS
+ if (WIN32)
+   list(APPEND REXGLUE_MODULE_TARGETS rexhid-xinput)
+ endif ()
++list(APPEND REXGLUE_MODULE_TARGETS rexui-uwp rexapu-xaudio2 rexhid-wgi)
+ 
+ if (REXGLUE_GPU_D3D12)
+   list(APPEND REXGLUE_MODULE_TARGETS rexgpu-xenos-d3d12)
+diff --git a/cmake/rexglue_target.cmake b/cmake/rexglue_target.cmake
+index 3ebd7b9..bb6dd19 100644
+--- a/cmake/rexglue_target.cmake
++++ b/cmake/rexglue_target.cmake
+@@ -357,6 +357,9 @@ function (_rexglue_get_staged_modules out_targets out_aliases)
+       rexhid-sdl3
+       rexui-sdl3
+       rexhid-xinput
++      rexui-uwp
++      rexapu-xaudio2
++      rexhid-wgi
+       PARENT_SCOPE
+   )
+   set(${out_aliases}
+@@ -374,6 +377,9 @@ function (_rexglue_get_staged_modules out_targets out_aliases)
+       rex::hid-sdl3
+       rex::ui-sdl3
+       rex::hid-xinput
++      rex::ui-uwp
++      rex::apu-xaudio2
++      rex::hid-wgi
+       PARENT_SCOPE
+   )
+ endfunction ()
+diff --git a/include/rex/app/app.h b/include/rex/app/app.h
+index 0bf7913..16e0147 100644
+--- a/include/rex/app/app.h
++++ b/include/rex/app/app.h
+@@ -362,11 +362,32 @@ int RunGuarded(Fn&& fn) noexcept {
+ REX_APP_API CLIArgList GetWindowsCommandLine();
+ #endif
+ 
++#if REX_PLATFORM_UWP
++/**
++ * Runs body inside CoreApplication::Run, on the view thread, which owns the CoreWindow that the
++ * UWP UI driver opens. Returns when body returns.
++ *
++ * @return What body returns, or 1 when the view could not start.
++ */
++REX_APP_API int RunUwpView(int (*body)());
++#endif
++
+ }  // namespace detail
+ 
+ }  // namespace rex::app
+ 
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_UWP
++/**
++ * UWP: wWinMain starts CoreApplication and fn runs on the view thread.
++ */
++#define REX_DETAIL_ENTRY_POINTS(fn)                                                   \
++  int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {                             \
++    return ::rex::app::detail::RunUwpView(+[]() -> int {                              \
++      return ::rex::app::detail::RunGuarded(                                          \
++          [] { return fn(::rex::app::detail::GetWindowsCommandLine()); });            \
++    });                                                                               \
++  }
++#elif REX_PLATFORM_WIN32
+ /**
+  * Defines main and wWinMain, both calling fn with the parsed command line.
+  *
+diff --git a/include/rex/apu/audio_system.h b/include/rex/apu/audio_system.h
+index 73922aa..613f49e 100644
+--- a/include/rex/apu/audio_system.h
++++ b/include/rex/apu/audio_system.h
+@@ -40,7 +40,7 @@ class REX_APU_API AudioSettings final : public SettingOwner {
+  public:
+   AudioSettings();
+ 
+-  REX_SETTING(std::string, driver, "sdl3",
++  REX_SETTING(std::string, driver, REX_DEFAULT_AUDIO_DRIVER,
+               "Audio driver, none for silence in an app that does not require audio", kStartupOnly);
+   REX_SETTING(bool, mute, false, "Mute the audio output");
+   REX_SETTING(bool, mute_unfocused, false, "Mute while the window does not have focus");
+diff --git a/include/rex/hid/input_system.h b/include/rex/hid/input_system.h
+index 47517de..d9ceca8 100644
+--- a/include/rex/hid/input_system.h
++++ b/include/rex/hid/input_system.h
+@@ -32,7 +32,7 @@ class REX_HID_API InputSettings final : public SettingOwner {
+  public:
+   InputSettings();
+ 
+-  REX_SETTING(std::string, drivers, "sdl3", "Input drivers in priority order, comma separated",
++  REX_SETTING(std::string, drivers, REX_DEFAULT_INPUT_DRIVERS, "Input drivers in priority order, comma separated",
+               kStartupOnly);
+   REX_SETTING(bool, shared_pads, false, "Every pad feeds user 0", kStartupOnly);
+   REX_SETTING(bool, vibration, true, "Allow vibration");
+diff --git a/include/rex/platform.h b/include/rex/platform.h
+index e86a6af..3816404 100644
+--- a/include/rex/platform.h
++++ b/include/rex/platform.h
+@@ -50,6 +50,21 @@
+ #ifndef REX_PLATFORM_LINUX
+ #define REX_PLATFORM_LINUX 0
+ #endif
++/** 1 in a build for the UWP app partition (REXGLUE_UWP), which is also REX_PLATFORM_WIN32. */
++#ifndef REX_PLATFORM_UWP
++#define REX_PLATFORM_UWP 0
++#endif
++
++/** The drivers a host selects when its settings name none. */
++#if REX_PLATFORM_UWP
++#define REX_DEFAULT_UI_DRIVER "uwp"
++#define REX_DEFAULT_AUDIO_DRIVER "xaudio2"
++#define REX_DEFAULT_INPUT_DRIVERS "wgi"
++#else
++#define REX_DEFAULT_UI_DRIVER "sdl3"
++#define REX_DEFAULT_AUDIO_DRIVER "sdl3"
++#define REX_DEFAULT_INPUT_DRIVERS "sdl3"
++#endif
+ 
+ #if defined(__GNUC__) && !defined(__clang__)
+ #define REX_COMPILER_GNUC 1
+diff --git a/include/rex/ui/ui_system.h b/include/rex/ui/ui_system.h
+index 75e294c..efb1115 100644
+--- a/include/rex/ui/ui_system.h
++++ b/include/rex/ui/ui_system.h
+@@ -119,7 +119,7 @@ class REX_UI_API UISettings final : public SettingOwner {
+  public:
+   UISettings();
+ 
+-  REX_SETTING(std::string, driver, "sdl3",
++  REX_SETTING(std::string, driver, REX_DEFAULT_UI_DRIVER,
+               "UI driver, none for headless in an app that does not require a UI", kStartupOnly);
+   REX_SETTING(std::string, title, "", "Window title, the app name when empty");
+   REX_SETTING(i32, window_width, 0, "Window width, 0 for the video mode width", Range{0, 16384});
+diff --git a/src/app/CMakeLists.txt b/src/app/CMakeLists.txt
+index 0af6f97..e1c8879 100644
+--- a/src/app/CMakeLists.txt
++++ b/src/app/CMakeLists.txt
+@@ -1,4 +1,7 @@
+ add_library(rexapp-objects OBJECT app.cpp command_line.cpp lifecycle.cpp title_app.cpp)
++if (REXGLUE_UWP)
++  target_sources(rexapp-objects PRIVATE uwp_entry.cpp)
++endif ()
+ add_library(rexapp SHARED $<TARGET_OBJECTS:rexapp-objects>)
+ add_library(rex::app ALIAS rexapp)
+ rex_target_headers(rexapp DIRS app)
+diff --git a/src/app/uwp_entry.cpp b/src/app/uwp_entry.cpp
+new file mode 100644
+index 0000000..7f78781
+--- /dev/null
++++ b/src/app/uwp_entry.cpp
+@@ -0,0 +1,62 @@
++/**
++ * @file        app/uwp_entry.cpp
++ *
++ * @brief       CoreApplication view that runs the title entry point (UWP app partition only).
++ */
++
++#include <rex/app/app.h>
++
++#include <winrt/Windows.ApplicationModel.Activation.h>
++#include <winrt/Windows.ApplicationModel.Core.h>
++#include <winrt/Windows.Foundation.h>
++#include <winrt/Windows.UI.Core.h>
++
++namespace rex::app::detail {
++
++namespace {
++
++namespace wamc = winrt::Windows::ApplicationModel::Core;
++namespace wuc = winrt::Windows::UI::Core;
++
++struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFrameworkView> {
++  View(int (*body)(), int* result) : body_(body), result_(result) {}
++
++  wamc::IFrameworkView CreateView() { return *this; }
++
++  void Initialize(const wamc::CoreApplicationView& view) {
++    // The splash screen stays until the window is activated.
++    view.Activated([](const auto&, const auto&) { wuc::CoreWindow::GetForCurrentThread().Activate(); });
++  }
++
++  void SetWindow(const wuc::CoreWindow&) {}
++
++  void Load(const winrt::hstring&) {}
++
++  void Run() {
++    // Deliver the activation before the title starts its own initialization.
++    wuc::CoreWindow::GetForCurrentThread().Dispatcher().ProcessEvents(
++        wuc::CoreProcessEventsOption::ProcessAllIfPresent);
++    *result_ = body_();
++  }
++
++  void Uninitialize() {}
++
++ private:
++  int (*body_)();
++  int* result_;
++};
++
++}  // namespace
++
++int RunUwpView(int (*body)()) {
++  int result = 1;
++  try {
++    winrt::init_apartment();
++    wamc::CoreApplication::Run(winrt::make<View>(body, &result));
++  } catch (const winrt::hresult_error& error) {
++    return ReportEntryFailure(winrt::to_string(error.message()).c_str());
++  }
++  return result;
++}
++
++}  // namespace rex::app::detail
+diff --git a/src/apu/CMakeLists.txt b/src/apu/CMakeLists.txt
+index 1d91a7c..8569eec 100644
+--- a/src/apu/CMakeLists.txt
++++ b/src/apu/CMakeLists.txt
+@@ -24,3 +24,6 @@ rexglue_add_version_resource(rexapu DESCRIPTION "ReXGlue audio")
+ if (REXGLUE_SDL3)
+   add_subdirectory(sdl3)
+ endif ()
++if (REXGLUE_UWP)
++  add_subdirectory(xaudio2)
++endif ()
+diff --git a/src/apu/xaudio2/CMakeLists.txt b/src/apu/xaudio2/CMakeLists.txt
+new file mode 100644
+index 0000000..74748af
+--- /dev/null
++++ b/src/apu/xaudio2/CMakeLists.txt
+@@ -0,0 +1,13 @@
++# XAudio2 output, the audio back end of the UWP build (Xbox Developer Mode).
++add_library(rexapu-xaudio2 SHARED xaudio2_audio_driver.cpp)
++add_library(rex::apu-xaudio2 ALIAS rexapu-xaudio2)
++rexglue_link_host_allocator(rexapu-xaudio2)
++set_target_properties(
++  rexapu-xaudio2
++  PROPERTIES EXPORT_NAME apu-xaudio2
++             CXX_VISIBILITY_PRESET hidden
++             VISIBILITY_INLINES_HIDDEN ON
++)
++rexglue_add_version_resource(rexapu-xaudio2 DESCRIPTION "ReXGlue XAudio2 output")
++target_include_directories(rexapu-xaudio2 PRIVATE ${REXGLUE_ROOT}/src)
++target_link_libraries(rexapu-xaudio2 PRIVATE rexbase xaudio2)
+diff --git a/src/apu/xaudio2/xaudio2_audio_driver.cpp b/src/apu/xaudio2/xaudio2_audio_driver.cpp
+new file mode 100644
+index 0000000..f0c9ee3
+--- /dev/null
++++ b/src/apu/xaudio2/xaudio2_audio_driver.cpp
+@@ -0,0 +1,224 @@
++/**
++ * @file        apu/xaudio2/xaudio2_audio_driver.cpp
++ *
++ * @brief       Audio output through XAudio2 (UWP, Xbox Developer Mode).
++ *
++ * A feeder thread keeps kQueuedBuffers buffers of kBufferFrames frames queued on one source voice
++ * and refills each one from the AudioFill callback when XAudio2 finishes playing it, which is the
++ * same pull model the SDL3 driver uses.
++ */
++
++#include <array>
++#include <atomic>
++#include <format>
++#include <memory>
++#include <span>
++#include <string_view>
++#include <thread>
++#include <vector>
++
++#include <windows.h>
++#include <xaudio2.h>
++
++#include <rex/apu/audio_driver.h>
++#include <rex/driver.h>
++#include <rex/driver_context.h>
++#include <rex/driver_module.h>
++#include <rex/driver_registration.h>
++
++namespace rex::apu::xaudio2 {
++
++namespace {
++
++constexpr u32 kQueuedBuffers = 3;
++constexpr u32 kBufferFrames = 512;  // ~10.7 ms at 48 kHz
++
++}  // namespace
++
++class XAudio2AudioDriver final : public IAudioDriver, private IXAudio2VoiceCallback {
++ public:
++  ~XAudio2AudioDriver() override { Shutdown(); }
++
++  std::string_view GetName() const override { return "xaudio2"; }
++
++  [[nodiscard]] Result<void> Initialize(IDriverContext&) override {
++    HRESULT hr = XAudio2Create(&engine_, 0, XAUDIO2_DEFAULT_PROCESSOR);
++    if (FAILED(hr)) {
++      return Err(ErrorCategory::kPlatform, std::format("XAudio2Create failed ({:#x})",
++                                                       static_cast<u32>(hr)));
++    }
++    hr = engine_->CreateMasteringVoice(&master_);
++    if (FAILED(hr)) {
++      engine_->Release();
++      engine_ = nullptr;
++      return Err(ErrorCategory::kPlatform, std::format("CreateMasteringVoice failed ({:#x})",
++                                                       static_cast<u32>(hr)));
++    }
++    XAUDIO2_VOICE_DETAILS details{};
++    master_->GetVoiceDetails(&details);
++    device_channels_ = details.InputChannels;
++    return Ok();
++  }
++
++  void Shutdown() override {
++    CloseDevice();
++    if (master_) {
++      master_->DestroyVoice();
++      master_ = nullptr;
++    }
++    if (engine_) {
++      engine_->Release();
++      engine_ = nullptr;
++    }
++  }
++
++  [[nodiscard]] Result<u32> OpenDevice(u32 channels, AudioFill fill) override {
++    CloseDevice();
++    if (!engine_) {
++      return Err<u32>(ErrorCategory::kPlatform, "XAudio2 is not initialized");
++    }
++    // Downmix happens in the fill callback; ask for stereo on a stereo device.
++    channels_ = (device_channels_ <= 2 && channels > 2) ? 2 : channels;
++    fill_ = std::move(fill);
++    WAVEFORMATEX format{};
++    format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
++    format.nChannels = static_cast<WORD>(channels_);
++    format.nSamplesPerSec = kAudioSampleRate;
++    format.wBitsPerSample = 32;
++    format.nBlockAlign = static_cast<WORD>(channels_ * sizeof(f32));
++    format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
++    const HRESULT hr = engine_->CreateSourceVoice(&voice_, &format, 0, XAUDIO2_DEFAULT_FREQ_RATIO,
++                                                  this);
++    if (FAILED(hr)) {
++      voice_ = nullptr;
++      channels_ = 0;
++      fill_ = nullptr;
++      return Err<u32>(ErrorCategory::kPlatform, std::format("CreateSourceVoice failed ({:#x})",
++                                                            static_cast<u32>(hr)));
++    }
++    for (auto& buffer : buffers_) {
++      buffer.assign(static_cast<size_t>(kBufferFrames) * channels_, 0.0f);
++    }
++    buffer_done_ = CreateEventExW(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE);
++    running_ = true;
++    for (u32 i = 0; i < kQueuedBuffers; ++i) {
++      Submit(i);
++    }
++    voice_->Start(0);
++    feeder_ = std::jthread([this](const std::stop_token& stop) { Feed(stop); });
++    return channels_;
++  }
++
++  void CloseDevice() override {
++    running_ = false;
++    if (feeder_.joinable()) {
++      feeder_.request_stop();
++      if (buffer_done_) {
++        SetEvent(buffer_done_);
++      }
++      feeder_.join();
++    }
++    if (voice_) {
++      voice_->Stop(0);
++      voice_->FlushSourceBuffers();
++      voice_->DestroyVoice();
++      voice_ = nullptr;
++    }
++    if (buffer_done_) {
++      CloseHandle(buffer_done_);
++      buffer_done_ = nullptr;
++    }
++    channels_ = 0;
++    fill_ = nullptr;
++  }
++
++  bool IsDeviceLost() const override { return device_lost_.load(); }
++
++ private:
++  void Submit(u32 index) {
++    std::vector<f32>& buffer = buffers_[index];
++    if (fill_) {
++      fill_(std::span<f32>(buffer.data(), buffer.size()), channels_);
++    }
++    XAUDIO2_BUFFER xbuffer{};
++    xbuffer.AudioBytes = static_cast<UINT32>(buffer.size() * sizeof(f32));
++    xbuffer.pAudioData = reinterpret_cast<const BYTE*>(buffer.data());
++    xbuffer.pContext = reinterpret_cast<void*>(static_cast<uintptr_t>(index));
++    voice_->SubmitSourceBuffer(&xbuffer);
++  }
++
++  void Feed(const std::stop_token& stop) {
++    u32 next = 0;
++    while (!stop.stop_requested()) {
++      WaitForSingleObjectEx(buffer_done_, 100, FALSE);
++      if (stop.stop_requested() || !running_) {
++        break;
++      }
++      XAUDIO2_VOICE_STATE state{};
++      voice_->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
++      // Refill every buffer XAudio2 has finished with, oldest first.
++      for (u32 queued = state.BuffersQueued; queued < kQueuedBuffers; ++queued) {
++        Submit(next);
++        next = (next + 1) % kQueuedBuffers;
++      }
++    }
++  }
++
++  // IXAudio2VoiceCallback, on the XAudio2 thread: only signal the feeder.
++  void STDMETHODCALLTYPE OnBufferEnd(void*) noexcept override {
++    if (buffer_done_) {
++      SetEvent(buffer_done_);
++    }
++  }
++  void STDMETHODCALLTYPE OnVoiceError(void*, HRESULT) noexcept override { device_lost_ = true; }
++  void STDMETHODCALLTYPE OnVoiceProcessingPassStart(UINT32) noexcept override {}
++  void STDMETHODCALLTYPE OnVoiceProcessingPassEnd() noexcept override {}
++  void STDMETHODCALLTYPE OnStreamEnd() noexcept override {}
++  void STDMETHODCALLTYPE OnBufferStart(void*) noexcept override {}
++  void STDMETHODCALLTYPE OnLoopEnd(void*) noexcept override {}
++
++  IXAudio2* engine_ = nullptr;
++  IXAudio2MasteringVoice* master_ = nullptr;
++  IXAudio2SourceVoice* voice_ = nullptr;
++  u32 device_channels_ = 2;
++  u32 channels_ = 0;
++  AudioFill fill_;
++  std::array<std::vector<f32>, kQueuedBuffers> buffers_;
++  HANDLE buffer_done_ = nullptr;
++  std::atomic<bool> running_{false};
++  std::atomic<bool> device_lost_{false};
++  std::jthread feeder_;
++};
++
++namespace {
++
++std::unique_ptr<IDriver> CreateDriver() {
++  return std::make_unique<XAudio2AudioDriver>();
++}
++
++constexpr std::array<DriverRegistration, 1> kDrivers = {
++    DriverRegistration{DriverType::kAudio, "xaudio2", {}, &CreateDriver}};
++
++}  // namespace
++
++class XAudio2AudioProvider final : public IModule, public IDriverModule {
++ public:
++  REX_MODULE_SERVES(::rex::IDriverModule)
++
++  std::string_view GetName() const override { return "rexapu-xaudio2"; }
++  [[nodiscard]] Result<void> Connect(IInterfaceFactory&) override {
++    rex::memory::SetTagName(rex::apu::kAPU, "APU");
++    return Ok();
++  }
++  void Disconnect() override {}
++  [[nodiscard]] Result<void> Init() override { return Ok(); }
++  void Shutdown() override {}
++  IInterface* QueryInterface(std::string_view name, u32 version) override {
++    return FindModuleInterface<IDriverModule>(*this, name, version);
++  }
++  std::span<const DriverRegistration> GetDrivers() const override { return kDrivers; }
++};
++
++}  // namespace rex::apu::xaudio2
++
++REX_DECLARE_MODULE(rex::apu::xaudio2::XAudio2AudioProvider)
+diff --git a/src/hid/CMakeLists.txt b/src/hid/CMakeLists.txt
+index 4e69250..69e6110 100644
+--- a/src/hid/CMakeLists.txt
++++ b/src/hid/CMakeLists.txt
+@@ -39,3 +39,6 @@ endif ()
+ if (WIN32)
+   add_subdirectory(xinput)
+ endif ()
++if (REXGLUE_UWP)
++  add_subdirectory(wgi)
++endif ()
+diff --git a/src/hid/wgi/CMakeLists.txt b/src/hid/wgi/CMakeLists.txt
+new file mode 100644
+index 0000000..d51b5db
+--- /dev/null
++++ b/src/hid/wgi/CMakeLists.txt
+@@ -0,0 +1,13 @@
++# Windows.Gaming.Input gamepads, the input API that works on Xbox in Developer Mode.
++add_library(rexhid-wgi SHARED wgi_input_driver.cpp)
++add_library(rex::hid-wgi ALIAS rexhid-wgi)
++rexglue_link_host_allocator(rexhid-wgi)
++set_target_properties(
++  rexhid-wgi
++  PROPERTIES EXPORT_NAME hid-wgi
++             CXX_VISIBILITY_PRESET hidden
++             VISIBILITY_INLINES_HIDDEN ON
++)
++rexglue_add_version_resource(rexhid-wgi DESCRIPTION "ReXGlue Windows.Gaming.Input gamepads")
++target_include_directories(rexhid-wgi PRIVATE ${REXGLUE_ROOT}/src)
++target_link_libraries(rexhid-wgi PRIVATE rexbase)
+diff --git a/src/hid/wgi/wgi_input_driver.cpp b/src/hid/wgi/wgi_input_driver.cpp
+new file mode 100644
+index 0000000..54a66ca
+--- /dev/null
++++ b/src/hid/wgi/wgi_input_driver.cpp
+@@ -0,0 +1,286 @@
++/**
++ * @file        hid/wgi/wgi_input_driver.cpp
++ *
++ * @brief       Gamepads through Windows.Gaming.Input (UWP, Xbox Developer Mode).
++ *
++ * Pads keep the slot they got when they connected, like XInput user indices, and their state is
++ * reported in XInput units so the rest of the input system needs no change. Windows.Gaming.Input
++ * does not expose the guide button.
++ */
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <condition_variable>
++#include <memory>
++#include <mutex>
++#include <span>
++#include <string_view>
++#include <thread>
++
++#include <winrt/Windows.Foundation.Collections.h>
++#include <winrt/Windows.Foundation.h>
++#include <winrt/Windows.Gaming.Input.h>
++
++#include <rex/driver.h>
++#include <rex/driver_context.h>
++#include <rex/driver_module.h>
++#include <rex/driver_registration.h>
++#include <rex/hid/input_driver.h>
++#include <rex/hid/pad.h>
++
++namespace rex::hid::wgi {
++
++namespace wgi = winrt::Windows::Gaming::Input;
++
++namespace {
++
++constexpr u32 kSlotCount = 4;
++constexpr u64 kDeviceBase = 0x57474900ull;  // "WGI"
++constexpr auto kPollInterval = std::chrono::milliseconds(500);
++
++// XInput button bits.
++constexpr u16 kDpadUp = 0x0001, kDpadDown = 0x0002, kDpadLeft = 0x0004, kDpadRight = 0x0008;
++constexpr u16 kStart = 0x0010, kBack = 0x0020, kLeftThumb = 0x0040, kRightThumb = 0x0080;
++constexpr u16 kLeftShoulder = 0x0100, kRightShoulder = 0x0200;
++constexpr u16 kA = 0x1000, kB = 0x2000, kX = 0x4000, kY = 0x8000;
++
++constexpr PadDeviceID DeviceForSlot(u32 slot) {
++  return PadDeviceID{kDeviceBase | slot};
++}
++
++bool SlotForDevice(PadDeviceID id, u32* out_slot) {
++  const u64 raw = id.value;
++  if ((raw & ~0xFFull) != kDeviceBase || (raw & 0xFF) >= kSlotCount) {
++    return false;
++  }
++  *out_slot = static_cast<u32>(raw & 0xFF);
++  return true;
++}
++
++Error NotConnected() {
++  return Error(ErrorCategory::kNotFound, "the pad disconnected");
++}
++
++u16 ToXInputButtons(wgi::GamepadButtons buttons) {
++  const auto has = [buttons](wgi::GamepadButtons b) { return (buttons & b) == b; };
++  u16 out = 0;
++  out |= has(wgi::GamepadButtons::DPadUp) ? kDpadUp : 0;
++  out |= has(wgi::GamepadButtons::DPadDown) ? kDpadDown : 0;
++  out |= has(wgi::GamepadButtons::DPadLeft) ? kDpadLeft : 0;
++  out |= has(wgi::GamepadButtons::DPadRight) ? kDpadRight : 0;
++  out |= has(wgi::GamepadButtons::Menu) ? kStart : 0;
++  out |= has(wgi::GamepadButtons::View) ? kBack : 0;
++  out |= has(wgi::GamepadButtons::LeftThumbstick) ? kLeftThumb : 0;
++  out |= has(wgi::GamepadButtons::RightThumbstick) ? kRightThumb : 0;
++  out |= has(wgi::GamepadButtons::LeftShoulder) ? kLeftShoulder : 0;
++  out |= has(wgi::GamepadButtons::RightShoulder) ? kRightShoulder : 0;
++  out |= has(wgi::GamepadButtons::A) ? kA : 0;
++  out |= has(wgi::GamepadButtons::B) ? kB : 0;
++  out |= has(wgi::GamepadButtons::X) ? kX : 0;
++  out |= has(wgi::GamepadButtons::Y) ? kY : 0;
++  return out;
++}
++
++u8 ToTrigger(double value) {
++  return static_cast<u8>(std::lround(std::clamp(value, 0.0, 1.0) * 255.0));
++}
++
++i16 ToThumb(double value) {
++  const double scaled = std::clamp(value, -1.0, 1.0) * (value < 0.0 ? 32768.0 : 32767.0);
++  return static_cast<i16>(std::lround(scaled));
++}
++
++}  // namespace
++
++class WgiInputDriver final : public IInputDriver {
++ public:
++  std::string_view GetName() const override { return "wgi"; }
++
++  [[nodiscard]] Result<void> Initialize(IDriverContext&) override {
++    try {
++      Poll();
++    } catch (const winrt::hresult_error& error) {
++      return Err(ErrorCategory::kPlatform, "Windows.Gaming.Input is unavailable, " +
++                                               winrt::to_string(error.message()));
++    }
++    plug_poll_ = std::jthread([this](const std::stop_token& stop) {
++      std::unique_lock lock(wake_mutex_);
++      while (!stop.stop_requested()) {
++        wake_.wait_for(lock, stop, kPollInterval, [] { return false; });
++        if (stop.stop_requested()) {
++          break;
++        }
++        lock.unlock();
++        try {
++          Poll();
++        } catch (const winrt::hresult_error&) {
++        }
++        lock.lock();
++      }
++    });
++    return Ok();
++  }
++
++  void Shutdown() override {
++    if (plug_poll_.joinable()) {
++      plug_poll_.request_stop();
++      plug_poll_.join();
++    }
++    std::lock_guard lock(pads_mutex_);
++    pads_.fill(nullptr);
++  }
++
++  u64 GetDeviceRevision() const override { return revision_.load(); }
++
++  void EnumerateDevices(std::vector<PadDevice>& out) override {
++    out.clear();
++    std::lock_guard lock(pads_mutex_);
++    for (u32 slot = 0; slot < kSlotCount; ++slot) {
++      if (!pads_[slot]) {
++        continue;
++      }
++      PadDevice device;
++      device.id = DeviceForSlot(slot);
++      device.name = "Gamepad";
++      device.info.type = PadType::kX360;
++      device.identity.xinput_slot = static_cast<i32>(slot);
++      out.push_back(std::move(device));
++    }
++  }
++
++  [[nodiscard]] Result<PadState> GetDeviceState(PadDeviceID id) override {
++    const wgi::Gamepad pad = PadFor(id);
++    if (!pad) {
++      return std::unexpected(NotConnected());
++    }
++    const wgi::GamepadReading reading = pad.GetCurrentReading();
++    PadState state;
++    state.buttons = ToXInputButtons(reading.Buttons);
++    state.left_trigger = ToTrigger(reading.LeftTrigger);
++    state.right_trigger = ToTrigger(reading.RightTrigger);
++    state.thumb_lx = ToThumb(reading.LeftThumbstickX);
++    state.thumb_ly = ToThumb(reading.LeftThumbstickY);
++    state.thumb_rx = ToThumb(reading.RightThumbstickX);
++    state.thumb_ry = ToThumb(reading.RightThumbstickY);
++    return state;
++  }
++
++  [[nodiscard]] Result<PadCapabilities> GetDeviceCapabilities(PadDeviceID id) override {
++    if (!PadFor(id)) {
++      return std::unexpected(NotConnected());
++    }
++    PadCapabilities caps;
++    caps.subtype = 1;  // XINPUT_DEVSUBTYPE_GAMEPAD
++    caps.flags = 0;
++    caps.supported.buttons = 0xF3FF;  // every XInput button except the guide button
++    caps.supported.left_trigger = 0xFF;
++    caps.supported.right_trigger = 0xFF;
++    caps.supported.thumb_lx = static_cast<i16>(0xFFC0);
++    caps.supported.thumb_ly = static_cast<i16>(0xFFC0);
++    caps.supported.thumb_rx = static_cast<i16>(0xFFC0);
++    caps.supported.thumb_ry = static_cast<i16>(0xFFC0);
++    caps.motors.left_motor = 0xFFFF;
++    caps.motors.right_motor = 0xFFFF;
++    return caps;
++  }
++
++  [[nodiscard]] Result<void> SetDeviceVibration(PadDeviceID id,
++                                                const PadVibration& vibration) override {
++    wgi::Gamepad pad = PadFor(id);
++    if (!pad) {
++      return std::unexpected(NotConnected());
++    }
++    wgi::GamepadVibration native{};
++    native.LeftMotor = vibration.left_motor / 65535.0;
++    native.RightMotor = vibration.right_motor / 65535.0;
++    pad.Vibration(native);
++    return {};
++  }
++
++ private:
++  wgi::Gamepad PadFor(PadDeviceID id) {
++    u32 slot = 0;
++    if (!SlotForDevice(id, &slot)) {
++      return nullptr;
++    }
++    std::lock_guard lock(pads_mutex_);
++    return pads_[slot];
++  }
++
++  /** Keeps known pads in their slots, frees the slots of gone pads and seats new ones. */
++  void Poll() {
++    const auto current = wgi::Gamepad::Gamepads();
++    std::lock_guard lock(pads_mutex_);
++    bool changed = false;
++    for (wgi::Gamepad& seated : pads_) {
++      if (!seated) {
++        continue;
++      }
++      bool present = false;
++      for (const wgi::Gamepad& pad : current) {
++        present = present || pad == seated;
++      }
++      if (!present) {
++        seated = nullptr;
++        changed = true;
++      }
++    }
++    for (const wgi::Gamepad& pad : current) {
++      if (std::find(pads_.begin(), pads_.end(), pad) != pads_.end()) {
++        continue;
++      }
++      const auto free = std::find(pads_.begin(), pads_.end(), nullptr);
++      if (free == pads_.end()) {
++        break;
++      }
++      *free = pad;
++      changed = true;
++    }
++    if (changed) {
++      ++revision_;
++    }
++  }
++
++  std::mutex pads_mutex_;
++  std::array<wgi::Gamepad, kSlotCount> pads_{nullptr, nullptr, nullptr, nullptr};
++  std::atomic<u64> revision_{1};
++  std::mutex wake_mutex_;
++  std::condition_variable_any wake_;
++  std::jthread plug_poll_;
++};
++
++namespace {
++
++std::unique_ptr<IDriver> CreateWgi() {
++  return std::make_unique<WgiInputDriver>();
++}
++
++constexpr std::array<DriverRegistration, 1> kDrivers = {
++    DriverRegistration{DriverType::kInput, "wgi", {}, &CreateWgi}};
++
++}  // namespace
++
++class WgiInputProvider final : public IModule, public IDriverModule {
++ public:
++  REX_MODULE_SERVES(::rex::IDriverModule)
++
++  std::string_view GetName() const override { return "rexhid-wgi"; }
++  [[nodiscard]] Result<void> Connect(IInterfaceFactory&) override {
++    rex::memory::SetTagName(rex::hid::kHID, "HID");
++    return {};
++  }
++  void Disconnect() override {}
++  [[nodiscard]] Result<void> Init() override { return Ok(); }
++  void Shutdown() override {}
++  IInterface* QueryInterface(std::string_view name, u32 version) override {
++    return FindModuleInterface<IDriverModule>(*this, name, version);
++  }
++  std::span<const DriverRegistration> GetDrivers() const override { return kDrivers; }
++};
++
++}  // namespace rex::hid::wgi
++
++REX_DECLARE_MODULE(rex::hid::wgi::WgiInputProvider)
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index a2073bc..211b3dd 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -48,3 +48,6 @@ rexglue_add_version_resource(rexui DESCRIPTION "ReXGlue UI")
+ if (REXGLUE_SDL3)
+   add_subdirectory(sdl3)
+ endif ()
++if (REXGLUE_UWP)
++  add_subdirectory(uwp)
++endif ()
+diff --git a/src/ui/uwp/CMakeLists.txt b/src/ui/uwp/CMakeLists.txt
+new file mode 100644
+index 0000000..d7bc4c0
+--- /dev/null
++++ b/src/ui/uwp/CMakeLists.txt
+@@ -0,0 +1,14 @@
++# UWP user interface: CoreWindow events and the window the D3D12 presenter draws to.
++add_library(rexui-uwp SHARED uwp_ui_driver.cpp)
++add_library(rex::ui-uwp ALIAS rexui-uwp)
++rexglue_link_host_allocator(rexui-uwp)
++set_target_properties(
++  rexui-uwp
++  PROPERTIES EXPORT_NAME ui-uwp
++             LINKER_LANGUAGE CXX
++             CXX_VISIBILITY_PRESET hidden
++             VISIBILITY_INLINES_HIDDEN ON
++)
++rexglue_add_version_resource(rexui-uwp DESCRIPTION "ReXGlue UWP user interface")
++target_include_directories(rexui-uwp PRIVATE ${REXGLUE_ROOT}/src)
++target_link_libraries(rexui-uwp PRIVATE rexbase)
+diff --git a/src/ui/uwp/uwp_ui_driver.cpp b/src/ui/uwp/uwp_ui_driver.cpp
+new file mode 100644
+index 0000000..e04587c
+--- /dev/null
++++ b/src/ui/uwp/uwp_ui_driver.cpp
+@@ -0,0 +1,602 @@
++/**
++ * @file        ui/uwp/uwp_ui_driver.cpp
++ *
++ * @brief       CoreWindow UI driver for the UWP app partition (Xbox Developer Mode).
++ *
++ * CoreWindow raises its events while the owning thread runs CoreDispatcher::ProcessEvents, so the
++ * handlers below run inside WaitEvents and deliver straight to the listener.
++ */
++
++#include "ui/uwp/uwp_ui_driver.h"
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <format>
++#include <string>
++
++#include <windows.h>
++
++#include <winrt/Windows.ApplicationModel.Core.h>
++#include <winrt/Windows.Foundation.Collections.h>
++#include <winrt/Windows.Foundation.h>
++#include <winrt/Windows.Graphics.Display.h>
++#include <winrt/Windows.System.UserProfile.h>
++#include <winrt/Windows.System.h>
++#include <winrt/Windows.UI.Core.h>
++#include <winrt/Windows.UI.Input.h>
++#include <winrt/Windows.UI.ViewManagement.h>
++
++#include <rex/driver.h>
++#include <rex/logging/log_category.h>
++#include <rex/string/text.h>
++
++namespace rex::ui::uwp {
++
++namespace wuc = winrt::Windows::UI::Core;
++namespace wf = winrt::Windows::Foundation;
++
++namespace {
++
++std::unique_ptr<IDriver> CreateDriver() {
++  return std::make_unique<UwpUIDriver>();
++}
++
++constexpr std::array<DriverRegistration, 1> kDrivers = {
++    DriverRegistration{DriverType::kUI, "uwp", {}, &CreateDriver}};
++
++constexpr f32 kWheelDelta = 120.0f;
++
++KeyModifiers ReadModifiers(const wuc::CoreWindow& window) {
++  using winrt::Windows::System::VirtualKey;
++  const auto down = [&](VirtualKey key) {
++    return (window.GetKeyState(key) & wuc::CoreVirtualKeyStates::Down) ==
++           wuc::CoreVirtualKeyStates::Down;
++  };
++  KeyModifiers modifiers = KeyModifiers::kNone;
++  if (down(VirtualKey::Shift)) {
++    modifiers |= KeyModifiers::kShift;
++  }
++  if (down(VirtualKey::Control)) {
++    modifiers |= KeyModifiers::kCtrl;
++  }
++  if (down(VirtualKey::Menu)) {
++    modifiers |= KeyModifiers::kAlt;
++  }
++  return modifiers;
++}
++
++MouseButton ButtonOf(winrt::Windows::UI::Input::PointerUpdateKind kind, bool& pressed) {
++  using winrt::Windows::UI::Input::PointerUpdateKind;
++  switch (kind) {
++    case PointerUpdateKind::LeftButtonPressed:
++      pressed = true;
++      return MouseButton::kLeft;
++    case PointerUpdateKind::LeftButtonReleased:
++      pressed = false;
++      return MouseButton::kLeft;
++    case PointerUpdateKind::RightButtonPressed:
++      pressed = true;
++      return MouseButton::kRight;
++    case PointerUpdateKind::RightButtonReleased:
++      pressed = false;
++      return MouseButton::kRight;
++    case PointerUpdateKind::MiddleButtonPressed:
++      pressed = true;
++      return MouseButton::kMiddle;
++    case PointerUpdateKind::MiddleButtonReleased:
++      pressed = false;
++      return MouseButton::kMiddle;
++    case PointerUpdateKind::XButton1Pressed:
++      pressed = true;
++      return MouseButton::kX1;
++    case PointerUpdateKind::XButton1Released:
++      pressed = false;
++      return MouseButton::kX1;
++    case PointerUpdateKind::XButton2Pressed:
++      pressed = true;
++      return MouseButton::kX2;
++    case PointerUpdateKind::XButton2Released:
++      pressed = false;
++      return MouseButton::kX2;
++    default:
++      return MouseButton::kNone;
++  }
++}
++
++}  // namespace
++
++struct UwpUIDriver::State {
++  IDriverContext* context = nullptr;
++  wuc::CoreWindow window{nullptr};
++  IUIEventListener* listener = nullptr;
++  HANDLE wake_event = nullptr;
++  bool quit_requested = false;
++  bool has_focus = true;
++  bool visible = true;
++  u32 delivered = 0;
++  f32 scale = 1.0f;
++  std::array<winrt::event_token, 11> tokens{};
++
++  void Deliver(const UIEvent& event) {
++    ++delivered;
++    if (listener) {
++      listener->OnUIEvent(event);
++    }
++  }
++
++  void Deliver(InputEvent& event) {
++    ++delivered;
++    if (listener) {
++      listener->OnInputEvent(event);
++    }
++  }
++
++  void UpdateScale() {
++    try {
++      const auto info = winrt::Windows::Graphics::Display::DisplayInformation::GetForCurrentView();
++      const f32 value = static_cast<f32>(info.RawPixelsPerViewPixel());
++      scale = value > 0.0f ? value : 1.0f;
++    } catch (const winrt::hresult_error&) {
++      scale = 1.0f;
++    }
++  }
++
++  WindowSize SizeInPixels() const {
++    if (!window) {
++      return {};
++    }
++    const wf::Rect bounds = window.Bounds();
++    return {static_cast<u32>(std::lround(bounds.Width * scale)),
++            static_cast<u32>(std::lround(bounds.Height * scale))};
++  }
++
++  void Key(const wuc::KeyEventArgs& args, bool down) {
++    const u16 code = static_cast<u16>(args.VirtualKey());
++    if (code == 0 || code > 0xFF) {
++      return;
++    }
++    InputEvent e{.type = down ? InputEvent::Type::kKeyDown : InputEvent::Type::kKeyUp,
++                 .key = static_cast<VirtualKey>(code),
++                 .modifiers = ReadModifiers(window),
++                 .repeat = down && args.KeyStatus().WasKeyDown};
++    Deliver(e);
++  }
++
++  void Pointer(const wuc::PointerEventArgs& args, bool button_event) {
++    const auto point = args.CurrentPoint();
++    const wf::Point position = point.Position();
++    const f32 x = std::trunc(position.X * scale);
++    const f32 y = std::trunc(position.Y * scale);
++    if (button_event) {
++      bool pressed = false;
++      const MouseButton button = ButtonOf(point.Properties().PointerUpdateKind(), pressed);
++      if (button == MouseButton::kNone) {
++        return;
++      }
++      InputEvent e{.type = pressed ? InputEvent::Type::kButtonDown : InputEvent::Type::kButtonUp,
++                   .button = button,
++                   .x = x,
++                   .y = y};
++      Deliver(e);
++      return;
++    }
++    InputEvent e{.type = InputEvent::Type::kMotion, .x = x, .y = y};
++    Deliver(e);
++  }
++
++  void Wheel(const wuc::PointerEventArgs& args) {
++    const auto point = args.CurrentPoint();
++    const auto properties = point.Properties();
++    const f32 detents = static_cast<f32>(properties.MouseWheelDelta()) / kWheelDelta;
++    const wf::Point position = point.Position();
++    InputEvent e{.type = InputEvent::Type::kWheel,
++                 .x = std::trunc(position.X * scale),
++                 .y = std::trunc(position.Y * scale)};
++    if (properties.IsHorizontalMouseWheel()) {
++      e.scroll_x = detents;
++    } else {
++      e.scroll_y = detents;
++    }
++    Deliver(e);
++  }
++
++  void Subscribe() {
++    size_t i = 0;
++    tokens[i++] = window.SizeChanged([this](auto&&, auto&&) {
++      UpdateScale();
++      UISetupEvent e(UIEvent::Type::kResize);
++      Deliver(e);
++    });
++    tokens[i++] = window.VisibilityChanged([this](auto&&, const wuc::VisibilityChangedEventArgs& a) {
++      visible = a.Visible();
++      UIEvent e(visible ? UIEvent::Type::kRestored : UIEvent::Type::kMinimized);
++      Deliver(e);
++    });
++    tokens[i++] = window.Activated([this](auto&&, const wuc::WindowActivatedEventArgs& a) {
++      has_focus = a.WindowActivationState() != wuc::CoreWindowActivationState::Deactivated;
++      UISetupEvent e(UIEvent::Type::kFocus);
++      Deliver(e);
++    });
++    tokens[i++] = window.Closed([this](auto&&, auto&&) {
++      quit_requested = true;
++      UIEvent e(UIEvent::Type::kClose);
++      Deliver(e);
++    });
++    tokens[i++] = window.KeyDown([this](auto&&, const wuc::KeyEventArgs& a) { Key(a, true); });
++    tokens[i++] = window.KeyUp([this](auto&&, const wuc::KeyEventArgs& a) { Key(a, false); });
++    tokens[i++] =
++        window.CharacterReceived([this](auto&&, const wuc::CharacterReceivedEventArgs& a) {
++          InputEvent e{.type = InputEvent::Type::kKeyChar, .character = a.KeyCode()};
++          Deliver(e);
++        });
++    tokens[i++] = window.PointerMoved([this](auto&&, const wuc::PointerEventArgs& a) {
++      Pointer(a, false);
++    });
++    tokens[i++] = window.PointerPressed([this](auto&&, const wuc::PointerEventArgs& a) {
++      Pointer(a, true);
++    });
++    tokens[i++] = window.PointerReleased([this](auto&&, const wuc::PointerEventArgs& a) {
++      Pointer(a, true);
++    });
++    tokens[i++] =
++        window.PointerWheelChanged([this](auto&&, const wuc::PointerEventArgs& a) { Wheel(a); });
++  }
++
++  void Unsubscribe() {
++    if (!window) {
++      return;
++    }
++    size_t i = 0;
++    window.SizeChanged(tokens[i++]);
++    window.VisibilityChanged(tokens[i++]);
++    window.Activated(tokens[i++]);
++    window.Closed(tokens[i++]);
++    window.KeyDown(tokens[i++]);
++    window.KeyUp(tokens[i++]);
++    window.CharacterReceived(tokens[i++]);
++    window.PointerMoved(tokens[i++]);
++    window.PointerPressed(tokens[i++]);
++    window.PointerReleased(tokens[i++]);
++    window.PointerWheelChanged(tokens[i++]);
++  }
++};
++
++UwpUIDriver::UwpUIDriver() : state_(std::make_unique<State>()) {}
++
++UwpUIDriver::~UwpUIDriver() {
++  Shutdown();
++}
++
++std::string_view UwpUIDriver::GetName() const {
++  return "uwp";
++}
++
++Result<void> UwpUIDriver::Initialize(IDriverContext& context) {
++  State& s = *state_;
++  s.context = &context;
++  s.wake_event = CreateEventExW(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE);
++  if (!s.wake_event) {
++    return Err(ErrorCategory::kPlatform,
++               std::format("CreateEventExW failed ({})", GetLastError()));
++  }
++  return Ok();
++}
++
++void UwpUIDriver::Shutdown() {
++  State& s = *state_;
++  CloseUIWindow();
++  if (s.wake_event) {
++    CloseHandle(s.wake_event);
++    s.wake_event = nullptr;
++  }
++  s.context = nullptr;
++}
++
++bool UwpUIDriver::HasDisplay() const {
++  return true;
++}
++
++Result<void> UwpUIDriver::OpenWindow(const WindowConfig& config) {
++  State& s = *state_;
++  if (s.window) {
++    return Err(ErrorCategory::kRuntime, "a window is already open");
++  }
++  s.window = wuc::CoreWindow::GetForCurrentThread();
++  if (!s.window) {
++    return Err(ErrorCategory::kPlatform,
++               "no CoreWindow on this thread; the title must start through the UWP entry point");
++  }
++  s.UpdateScale();
++  s.Subscribe();
++  s.window.Activate();
++  if (config.fullscreen) {
++    SetFullscreen(true, false, 0, 0, 0);
++  }
++  const WindowSize size = s.SizeInPixels();
++  REXUI_INFO("UWP CoreWindow {}x{} px, scale {:.3g}", size.width_px, size.height_px, s.scale);
++  return Ok();
++}
++
++void UwpUIDriver::CloseUIWindow() {
++  State& s = *state_;
++  if (s.window) {
++    s.Unsubscribe();
++    s.window = nullptr;
++  }
++}
++
++void UwpUIDriver::SetTitle(std::string_view title) {
++  try {
++    winrt::Windows::UI::ViewManagement::ApplicationView::GetForCurrentView().Title(
++        winrt::to_hstring(std::string(title)));
++  } catch (const winrt::hresult_error&) {
++  }
++}
++
++void UwpUIDriver::SetSize(u32 width, u32 height) {
++  if (!state_->window) {
++    return;
++  }
++  try {
++    const f32 scale = state_->scale;
++    winrt::Windows::UI::ViewManagement::ApplicationView::GetForCurrentView().TryResizeView(
++        wf::Size{static_cast<f32>(width) / scale, static_cast<f32>(height) / scale});
++  } catch (const winrt::hresult_error&) {
++  }
++}
++
++void UwpUIDriver::SetLimits(u32 min_width, u32 min_height, AspectRatio) {
++  if (!state_->window || !min_width || !min_height) {
++    return;
++  }
++  try {
++    const f32 scale = state_->scale;
++    winrt::Windows::UI::ViewManagement::ApplicationView::GetForCurrentView().SetPreferredMinSize(
++        wf::Size{static_cast<f32>(min_width) / scale, static_cast<f32>(min_height) / scale});
++  } catch (const winrt::hresult_error&) {
++  }
++}
++
++void UwpUIDriver::SetFullscreen(bool fullscreen, bool, i32, u32, u32) {
++  if (!state_->window) {
++    return;
++  }
++  // On Xbox the view is always full screen; on the desktop this toggles the app window.
++  try {
++    auto view = winrt::Windows::UI::ViewManagement::ApplicationView::GetForCurrentView();
++    if (fullscreen) {
++      view.TryEnterFullScreenMode();
++    } else {
++      view.ExitFullScreenMode();
++    }
++  } catch (const winrt::hresult_error&) {
++  }
++}
++
++void UwpUIDriver::RaiseWindow() {
++  if (state_->window) {
++    state_->window.Activate();
++  }
++}
++
++void UwpUIDriver::SetCursorShape(bool visible, CursorShape shape) {
++  State& s = *state_;
++  if (!s.window) {
++    return;
++  }
++  if (!visible) {
++    s.window.PointerCursor(nullptr);
++    return;
++  }
++  wuc::CoreCursorType type = wuc::CoreCursorType::Arrow;
++  switch (shape) {
++    case CursorShape::kTextInput:
++      type = wuc::CoreCursorType::IBeam;
++      break;
++    case CursorShape::kResizeAll:
++      type = wuc::CoreCursorType::SizeAll;
++      break;
++    case CursorShape::kResizeNS:
++      type = wuc::CoreCursorType::SizeNorthSouth;
++      break;
++    case CursorShape::kResizeEW:
++      type = wuc::CoreCursorType::SizeWestEast;
++      break;
++    case CursorShape::kResizeNESW:
++      type = wuc::CoreCursorType::SizeNortheastSouthwest;
++      break;
++    case CursorShape::kResizeNWSE:
++      type = wuc::CoreCursorType::SizeNorthwestSoutheast;
++      break;
++    case CursorShape::kHand:
++      type = wuc::CoreCursorType::Hand;
++      break;
++    case CursorShape::kNotAllowed:
++      type = wuc::CoreCursorType::UniversalNo;
++      break;
++    default:
++      break;
++  }
++  s.window.PointerCursor(wuc::CoreCursor(type, 0));
++}
++
++void UwpUIDriver::SetPointerMode(PointerMode mode) {
++  State& s = *state_;
++  if (!s.window) {
++    return;
++  }
++  if (mode == PointerMode::kFree) {
++    s.window.PointerCursor(wuc::CoreCursor(wuc::CoreCursorType::Arrow, 0));
++  } else {
++    s.window.PointerCursor(nullptr);
++  }
++}
++
++void UwpUIDriver::CaptureMouse(bool captured) {
++  State& s = *state_;
++  if (!s.window) {
++    return;
++  }
++  if (captured) {
++    s.window.SetPointerCapture();
++  } else {
++    s.window.ReleasePointerCapture();
++  }
++}
++
++f32 UwpUIDriver::GetContentScale() const {
++  return state_->scale;
++}
++
++WindowSize UwpUIDriver::GetWindowSize() const {
++  return state_->SizeInPixels();
++}
++
++bool UwpUIDriver::HasFocus() const {
++  return state_->has_focus;
++}
++
++void UwpUIDriver::SetTextInputActive(bool) {}
++
++Result<NativeWindow> UwpUIDriver::GetNativeWindow() const {
++  const State& s = *state_;
++  if (!s.window) {
++    return Err<NativeWindow>(ErrorCategory::kNotFound, "the window is not open");
++  }
++  NativeWindow result;
++  result.type = NativeWindow::Type::kCoreWindow;
++  // The CoreWindow outlives every swap chain made from it; no reference is added here.
++  result.window = winrt::get_abi(s.window);
++  return result;
++}
++
++bool UwpUIDriver::WaitEvents(IUIEventListener& listener, u32 timeout_ms) {
++  State& s = *state_;
++  if (!s.window) {
++    return !s.quit_requested;
++  }
++  s.listener = &listener;
++  s.delivered = 0;
++  const auto dispatcher = s.window.Dispatcher();
++  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
++  for (;;) {
++    dispatcher.ProcessEvents(wuc::CoreProcessEventsOption::ProcessAllIfPresent);
++    if (s.delivered || s.quit_requested || timeout_ms == 0) {
++      break;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now >= deadline) {
++      break;
++    }
++    // CoreDispatcher has no timed wait; sleep in short slices so window events stay responsive.
++    const auto left =
++        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
++    const DWORD slice = static_cast<DWORD>(std::min<long long>(left, 2));
++    if (WaitForSingleObjectEx(s.wake_event, slice, FALSE) == WAIT_OBJECT_0) {
++      dispatcher.ProcessEvents(wuc::CoreProcessEventsOption::ProcessAllIfPresent);
++      break;
++    }
++  }
++  s.listener = nullptr;
++  return !s.quit_requested;
++}
++
++void UwpUIDriver::WakeUp() {
++  if (state_->wake_event) {
++    SetEvent(state_->wake_event);
++  }
++}
++
++Result<u32> UwpUIDriver::ShowMessageBox(MessageType type, std::string_view title,
++                                        std::string_view body, std::span<const std::string>) {
++  // UWP has no synchronous message box. The text goes to the log and the first button is chosen,
++  // which is the default action in every SDK prompt.
++  switch (type) {
++    case MessageType::kError:
++      REXUI_ERROR("{}: {}", title, body);
++      break;
++    case MessageType::kWarning:
++      REXUI_WARN("{}: {}", title, body);
++      break;
++    default:
++      REXUI_INFO("{}: {}", title, body);
++      break;
++  }
++  return 0u;
++}
++
++Result<std::vector<std::filesystem::path>> UwpUIDriver::ShowFileDialog(const FileDialogConfig&) {
++  return Err<std::vector<std::filesystem::path>>(ErrorCategory::kPlatform,
++                                                 "file dialogs are not available on UWP");
++}
++
++std::vector<Monitor> UwpUIDriver::GetDisplays() {
++  const WindowSize size = state_->SizeInPixels();
++  Monitor monitor;
++  monitor.index = 0;
++  monitor.name = "CoreWindow";
++  monitor.width = size.width_px;
++  monitor.height = size.height_px;
++  return {monitor};
++}
++
++std::vector<HostLocale> UwpUIDriver::GetPreferredLocales() {
++  std::vector<HostLocale> result;
++  try {
++    for (const winrt::hstring& tag :
++         winrt::Windows::System::UserProfile::GlobalizationPreferences::Languages()) {
++      const std::string text = winrt::to_string(tag);
++      HostLocale locale;
++      const size_t dash = text.find('-');
++      locale.language = text.substr(0, dash);
++      if (dash != std::string::npos) {
++        const size_t next = text.find('-', dash + 1);
++        const std::string part = text.substr(dash + 1, next == std::string::npos
++                                                           ? std::string::npos
++                                                           : next - dash - 1);
++        // A region is two letters; a script subtag (Hans, Latn) comes first in some tags.
++        if (part.size() == 2) {
++          locale.country = part;
++        } else if (next != std::string::npos) {
++          locale.country = text.substr(next + 1, 2);
++        }
++      }
++      result.push_back(std::move(locale));
++    }
++  } catch (const winrt::hresult_error&) {
++  }
++  return result;
++}
++
++std::string UwpUIDriver::GetClipboardText() {
++  return {};
++}
++
++void UwpUIDriver::SetClipboardText(std::string_view) {}
++
++std::string_view UwpUIProvider::GetName() const {
++  return "rexui-uwp";
++}
++
++Result<void> UwpUIProvider::Connect(IInterfaceFactory&) {
++  rex::memory::SetTagName(rex::ui::kUI, "UI");
++  return Ok();
++}
++
++void UwpUIProvider::Disconnect() {}
++
++Result<void> UwpUIProvider::Init() {
++  return Ok();
++}
++
++void UwpUIProvider::Shutdown() {}
++
++std::span<const DriverRegistration> UwpUIProvider::GetDrivers() const {
++  return kDrivers;
++}
++
++}  // namespace rex::ui::uwp
++
++REX_DECLARE_MODULE(rex::ui::uwp::UwpUIProvider)
+diff --git a/src/ui/uwp/uwp_ui_driver.h b/src/ui/uwp/uwp_ui_driver.h
+new file mode 100644
+index 0000000..58ee89d
+--- /dev/null
++++ b/src/ui/uwp/uwp_ui_driver.h
+@@ -0,0 +1,83 @@
++/**
++ * @file        ui/uwp/uwp_ui_driver.h
++ *
++ * @brief       UI driver for the UWP app partition (Xbox Developer Mode): a CoreWindow.
++ *
++ * The window belongs to the thread CoreApplication runs the view on, which is the thread that
++ * calls the title entry point (see rex/app/uwp_entry.h). OpenWindow and WaitEvents must run there.
++ */
++
++#pragma once
++
++#include <memory>
++
++#include <rex/driver_context.h>
++#include <rex/driver_module.h>
++#include <rex/driver_registration.h>
++#include <rex/platform/native_window.h>
++#include <rex/ui/dialog.h>
++#include <rex/ui/ui_driver.h>
++#include <rex/ui/ui_event.h>
++#include <rex/ui/window.h>
++
++namespace rex::ui::uwp {
++
++class UwpUIDriver final : public IUIDriver {
++ public:
++  UwpUIDriver();
++  ~UwpUIDriver() override;
++
++  std::string_view GetName() const override;
++  [[nodiscard]] Result<void> Initialize(IDriverContext& context) override;
++  void Shutdown() override;
++
++  bool HasDisplay() const override;
++  [[nodiscard]] Result<void> OpenWindow(const WindowConfig& config) override;
++  void CloseUIWindow() override;
++  void SetTitle(std::string_view title) override;
++  void SetSize(u32 width, u32 height) override;
++  void SetLimits(u32 min_width, u32 min_height, AspectRatio ratio) override;
++  void SetFullscreen(bool fullscreen, bool exclusive, i32 monitor, u32 mode_width,
++                     u32 mode_height) override;
++  void RaiseWindow() override;
++  void SetCursorShape(bool visible, CursorShape shape) override;
++  void SetPointerMode(PointerMode mode) override;
++  void CaptureMouse(bool captured) override;
++  f32 GetContentScale() const override;
++  WindowSize GetWindowSize() const override;
++  bool HasFocus() const override;
++  void SetTextInputActive(bool active) override;
++  [[nodiscard]] Result<NativeWindow> GetNativeWindow() const override;
++  bool WaitEvents(IUIEventListener& listener, u32 timeout_ms) override;
++  void WakeUp() override;
++  [[nodiscard]] Result<u32> ShowMessageBox(MessageType type, std::string_view title,
++                                           std::string_view body,
++                                           std::span<const std::string> buttons) override;
++  [[nodiscard]] Result<std::vector<std::filesystem::path>> ShowFileDialog(
++      const FileDialogConfig& config) override;
++  std::vector<Monitor> GetDisplays() override;
++  std::vector<HostLocale> GetPreferredLocales() override;
++  std::string GetClipboardText() override;
++  void SetClipboardText(std::string_view text) override;
++
++ private:
++  struct State;
++  std::unique_ptr<State> state_;
++};
++
++class UwpUIProvider final : public IModule, public IDriverModule {
++ public:
++  REX_MODULE_SERVES(::rex::IDriverModule)
++
++  std::string_view GetName() const override;
++  [[nodiscard]] Result<void> Connect(IInterfaceFactory& factory) override;
++  void Disconnect() override;
++  [[nodiscard]] Result<void> Init() override;
++  void Shutdown() override;
++  IInterface* QueryInterface(std::string_view name, u32 version) override {
++    return FindModuleInterface<IDriverModule>(*this, name, version);
++  }
++  std::span<const DriverRegistration> GetDrivers() const override;
++};
++
++}  // namespace rex::ui::uwp

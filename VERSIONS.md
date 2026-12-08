@@ -59,3 +59,16 @@ DXC submodules: DirectX-Headers 980971e, SPIRV-Headers 4965431, SPIRV-Tools ef96
   PipeWire 1.6.2 the `gamescope-pw` thread blocks and the capture never delivers frames. Built with gcc (the image's
   clang does not link). Defined in `containers/capture-gamescope.Dockerfile`. Only for running and recording; the game
   is still built with the regular build image (`eden-recomp:build`).
+
+## Xbox (UWP) port toolchain (2026-12-08, see docs/xbox.md)
+
+Not built here: these are the Windows tools the console builds were made with. Nothing third party is vendored.
+
+| Component | Version |
+|---|---|
+| rexglue-sdk | tag v0.11.0 + `patches/sdk` 0001-0016 + `patches/xbox-uwp` 0001-0015 |
+| Compiler | clang 23.1.6 (LLVM), with `llvm-readobj` for the import audit |
+| MSVC | Visual Studio 2022 Build Tools 17.14 (MSVC 14.44.35207, `lib\x64\store`) |
+| Windows SDK | 10.0.26100 (C++/WinRT headers; App Certification Kit `SupportedAPIs-x64.xml`) |
+| VCLibs framework | Microsoft.VCLibs.140.00 14.0.33519.0 x64 |
+| Build system | Ninja |

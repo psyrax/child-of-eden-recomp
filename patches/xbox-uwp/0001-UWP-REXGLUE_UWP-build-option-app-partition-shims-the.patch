@@ -1,0 +1,694 @@
+UWP: REXGLUE_UWP build option, app-partition shims; the SDK builds and links against WindowsApp.lib only
+
+- REXGLUE_UWP drops SDL3, Vulkan, glslang and the recompiler tool, defines
+  WINAPI_FAMILY_APP and links only WindowsApp.lib (+ oldnames for FFmpeg).
+- win_app_compat.h: CreateFileW via CreateFile2, GetFileSize via GetFileSizeEx,
+  PulseEvent via SetEvent+ResetEvent; prototypes for VEH, SetThreadContext and
+  SetThreadStackGuarantee, which WindowsApp.lib exports but headers hide.
+- Fibers use the Ex variants; known folders come from ApplicationData LocalState.
+- Command line parsed without shell32; no relaunch, timer period or MessageBoxW on UWP.
+- D3D12 presenter: CoreWindow surface type and CreateSwapChainForCoreWindow.
+
+ CMakeLists.txt                               | 30 +++++++++-
+ cmake/rexglue_export_targets.cmake           | 13 ++++-
+ cmake/rexglue_install.cmake                  | 12 ++--
+ include/rex/platform/native_window.h         |  1 +
+ src/app/app.cpp                              | 34 +++++++++++-
+ src/apu/CMakeLists.txt                       |  4 +-
+ src/base/crash_win.cpp                       |  1 +
+ src/base/fiber_win32.cpp                     |  4 +-
+ src/base/mapped_memory_win.cpp               |  2 +-
+ src/base/platform/file_win.cpp               | 35 ++++++++++++
+ src/base/platform_win.h                      | 16 +++++-
+ src/base/process_lifecycle.cpp               |  2 +-
+ src/base/relaunch_win.cpp                    |  9 +++
+ src/base/system_win.cpp                      |  9 +++
+ src/base/win_app_compat.h                    | 58 ++++++++++++++++++++
+ src/filesystem/host_file_win.cpp             |  2 +
+ src/gpu/xenos/CMakeLists.txt                 |  2 +
+ src/gpu/xenos/host/d3d12/d3d12_presenter.cpp | 13 +++++
+ src/gpu/xenos/host/presenter.cpp             |  2 +
+ src/gpu/xenos/host/surface.cpp               |  2 +
+ src/gpu/xenos/host/surface.h                 |  2 +
+ src/hid/CMakeLists.txt                       |  4 +-
+ src/ui/CMakeLists.txt                        |  4 +-
+ thirdparty/CMakeLists.txt                    | 14 ++++-
+ 24 files changed, 255 insertions(+), 20 deletions(-)
+ create mode 100644 src/base/win_app_compat.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6fff098..ad8daf1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -61,6 +61,27 @@ else ()
+   set(REXGLUE_GPU_D3D12 OFF)
+ endif ()
+ 
++# UWP app partition (Xbox Series X|S Developer Mode, also runs on Windows desktop as a packaged app).
++# No SDL3 and no Vulkan: the window comes from CoreWindow, audio from XAudio2 and input from
++# Windows.Gaming.Input. Configure from a "vcvars64 store" environment so the app CRT is linked.
++option(REXGLUE_UWP "Build for the UWP app partition (no SDL3, no Vulkan)" OFF)
++if (REXGLUE_UWP)
++  if (NOT WIN32)
++    message(FATAL_ERROR "REXGLUE_UWP needs a Windows target")
++  endif ()
++  set(REXGLUE_VULKAN OFF)
++  set(REXGLUE_SDL3 OFF)
++  add_compile_definitions(WINAPI_FAMILY=WINAPI_FAMILY_APP _WIN32_WINNT=0x0A00 REX_PLATFORM_UWP=1)
++  # Only the umbrella library of the app partition; anything else must fail to link.
++  set(CMAKE_C_STANDARD_LIBRARIES "-lWindowsApp -loldnames" CACHE STRING "" FORCE)
++  set(CMAKE_CXX_STANDARD_LIBRARIES "-lWindowsApp -loldnames" CACHE STRING "" FORCE)
++  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
++  add_link_options("LINKER:/APPCONTAINER")
++else ()
++  set(REXGLUE_VULKAN ON)
++  set(REXGLUE_SDL3 ON)
++endif ()
++
+ # Root of the SDK source tree
+ set(REXGLUE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+ 
+@@ -308,8 +329,11 @@ add_subdirectory(src/kernel)
+ add_subdirectory(src/xam)
+ add_subdirectory(src/xbdm)
+ add_subdirectory(src/app)
+-add_subdirectory(src/codegen)
+-add_subdirectory(src/rexglue)
++# The recompiler is a desktop tool; a UWP build reuses the code it generated on the desktop.
++if (NOT REXGLUE_UWP)
++  add_subdirectory(src/codegen)
++  add_subdirectory(src/rexglue)
++endif ()
+ rexglue_group_object_libraries()
+ include(cmake/rexglue_sdk.cmake)
+ 
+@@ -330,7 +354,7 @@ message(STATUS "  Compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSIO
+ message(STATUS "  Configurations: ${CMAKE_CONFIGURATION_TYPES}")
+ message(STATUS "  Output Dir: ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+ message(STATUS "  C++ Standard: C++${CMAKE_CXX_STANDARD}")
+-message(STATUS "  GPU: D3D12=${REXGLUE_GPU_D3D12} Vulkan=ON")
++message(STATUS "  GPU: D3D12=${REXGLUE_GPU_D3D12} Vulkan=${REXGLUE_VULKAN} SDL3=${REXGLUE_SDL3} UWP=${REXGLUE_UWP}")
+ message(STATUS "  Tracy: ${REXGLUE_ENABLE_TRACY}")
+ message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
+ message(STATUS "===========================================")
+diff --git a/cmake/rexglue_export_targets.cmake b/cmake/rexglue_export_targets.cmake
+index 6031630..a9094b0 100644
+--- a/cmake/rexglue_export_targets.cmake
++++ b/cmake/rexglue_export_targets.cmake
+@@ -3,7 +3,9 @@ set_target_properties(rexppc PROPERTIES EXPORT_NAME ppc)
+ set_target_properties(rexkernel PROPERTIES EXPORT_NAME kernel)
+ set_target_properties(rexxam PROPERTIES EXPORT_NAME xam)
+ set_target_properties(rexxbdm PROPERTIES EXPORT_NAME xbdm)
+-set_target_properties(rexcodegen PROPERTIES EXPORT_NAME codegen)
++if (TARGET rexcodegen)
++  set_target_properties(rexcodegen PROPERTIES EXPORT_NAME codegen)
++endif ()
+ set_target_properties(rexgpu PROPERTIES EXPORT_NAME gpu)
+ 
+ set(REXGLUE_INSTALL_TARGETS
+@@ -39,6 +41,15 @@ if (REXGLUE_GPU_D3D12)
+   list(APPEND REXGLUE_MODULE_TARGETS rexgpu-xenos-d3d12)
+ endif ()
+ 
++# Drop the modules this configuration does not build (UWP has no SDL3 and no Vulkan modules).
++set(_rexglue_built_modules "")
++foreach (_module IN LISTS REXGLUE_MODULE_TARGETS)
++  if (TARGET ${_module})
++    list(APPEND _rexglue_built_modules ${_module})
++  endif ()
++endforeach ()
++set(REXGLUE_MODULE_TARGETS ${_rexglue_built_modules})
++
+ if (REXGLUE_ENABLE_TRACY)
+   list(APPEND REXGLUE_INSTALL_TARGETS TracyClient)
+ endif ()
+diff --git a/cmake/rexglue_install.cmake b/cmake/rexglue_install.cmake
+index 24db2b5..bc4bbbe 100644
+--- a/cmake/rexglue_install.cmake
++++ b/cmake/rexglue_install.cmake
+@@ -101,11 +101,13 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/rexglueModules-$<CONFIG>.cmake
+ )
+ 
+ # A Debug codegen tool runs an order of magnitude slower, so only Release is installed.
+-install(
+-  TARGETS rexglue
+-  EXPORT rexglueTargets
+-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} CONFIGURATIONS Release
+-)
++if (TARGET rexglue)
++  install(
++    TARGETS rexglue
++    EXPORT rexglueTargets
++    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} CONFIGURATIONS Release
++  )
++endif ()
+ 
+ # Install public headers
+ install(DIRECTORY include/rex DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+diff --git a/include/rex/platform/native_window.h b/include/rex/platform/native_window.h
+index c30344a..891f60e 100644
+--- a/include/rex/platform/native_window.h
++++ b/include/rex/platform/native_window.h
+@@ -21,6 +21,7 @@ struct NativeWindow {
+     kCocoa,   /**< window is an NSWindow pointer and layer a CAMetalLayer pointer. */
+     kWayland, /**< window is a wl_surface pointer and display a wl_display pointer. */
+     kX11,     /**< window is an X11 Window id stored as an integer and display a Display pointer. */
++    kCoreWindow, /**< window is the IUnknown of a Windows.UI.Core.CoreWindow (UWP, Xbox). */
+   };
+   Type type = Type::kNone;
+   void* window = nullptr;
+diff --git a/src/app/app.cpp b/src/app/app.cpp
+index 94ca390..211afed 100644
+--- a/src/app/app.cpp
++++ b/src/app/app.cpp
+@@ -76,7 +76,39 @@ void LogOpenFileLimit() {
+ 
+ namespace detail {
+ 
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_WIN32 && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
++// UWP: CommandLineToArgvW (shell32) is not in the app partition. Splits on spaces and keeps quoted
++// runs together, which covers what a packaged app receives (its own path and optional arguments).
++CLIArgList GetWindowsCommandLine() {
++  std::vector<std::string> args;
++  std::u16string current;
++  bool quoted = false;
++  bool have_token = false;
++  for (const wchar_t* it = GetCommandLineW(); it && *it; ++it) {
++    const wchar_t c = *it;
++    if (c == L'"') {
++      quoted = !quoted;
++      have_token = true;
++    } else if ((c == L' ' || c == L'\t') && !quoted) {
++      if (have_token) {
++        args.push_back(rex::string::ToUTF8(current));
++        current.clear();
++        have_token = false;
++      }
++    } else {
++      current.push_back(static_cast<char16_t>(c));
++      have_token = true;
++    }
++  }
++  if (have_token) {
++    args.push_back(rex::string::ToUTF8(current));
++  }
++  if (!args.empty()) {
++    args.erase(args.begin());  // the program name
++  }
++  return CLIArgList::Parse(args);
++}
++#elif REX_PLATFORM_WIN32
+ CLIArgList GetWindowsCommandLine() {
+   i32 count = 0;
+   LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &count);
+diff --git a/src/apu/CMakeLists.txt b/src/apu/CMakeLists.txt
+index 959f0c9..1d91a7c 100644
+--- a/src/apu/CMakeLists.txt
++++ b/src/apu/CMakeLists.txt
+@@ -21,4 +21,6 @@ endforeach ()
+ rex_target_pch(rexapu-objects)
+ rexglue_add_version_resource(rexapu DESCRIPTION "ReXGlue audio")
+ 
+-add_subdirectory(sdl3)
++if (REXGLUE_SDL3)
++  add_subdirectory(sdl3)
++endif ()
+diff --git a/src/base/crash_win.cpp b/src/base/crash_win.cpp
+index 2cd1357..f20fd2b 100644
+--- a/src/base/crash_win.cpp
++++ b/src/base/crash_win.cpp
+@@ -171,6 +171,7 @@ void UninstallPlatform() {
+ }  // namespace detail
+ 
+ void PrepareThreadForCrash() {
++  // Declared for UWP in platform_win.h; exported by kernel32 on every partition.
+   ULONG guarantee = 64 * 1024;
+   SetThreadStackGuarantee(&guarantee);
+ }
+diff --git a/src/base/fiber_win32.cpp b/src/base/fiber_win32.cpp
+index 4024621..d7cfc34 100644
+--- a/src/base/fiber_win32.cpp
++++ b/src/base/fiber_win32.cpp
+@@ -28,7 +28,7 @@ Fiber* Fiber::GetCurrent() {
+ 
+ Fiber* Fiber::ConvertCurrentThread() {
+   auto f = std::make_unique<Fiber>();
+-  f->handle_ = ::ConvertThreadToFiber(nullptr);
++  f->handle_ = ::ConvertThreadToFiberEx(nullptr, 0);
+   if (!f->handle_) {
+     return nullptr;
+   }
+@@ -39,7 +39,7 @@ Fiber* Fiber::ConvertCurrentThread() {
+ 
+ Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
+   auto f = std::make_unique<Fiber>();
+-  f->handle_ = ::CreateFiber(stack_size, reinterpret_cast<LPFIBER_START_ROUTINE>(entry), arg);
++  f->handle_ = ::CreateFiberEx(stack_size, stack_size, 0, reinterpret_cast<LPFIBER_START_ROUTINE>(entry), arg);
+   if (!f->handle_) {
+     return nullptr;
+   }
+diff --git a/src/base/mapped_memory_win.cpp b/src/base/mapped_memory_win.cpp
+index a02703c..cbd11c4 100644
+--- a/src/base/mapped_memory_win.cpp
++++ b/src/base/mapped_memory_win.cpp
+@@ -77,7 +77,7 @@ class Win32MappedMemory : public MappedMemory {
+     data_ = MapViewOfFile(mapping_handle, view_access, aligned_offset >> 32,
+                           aligned_offset & 0xFFFFFFFF, aligned_length);
+ #else
+-    data_ = MapViewOfFileFromApp(mapping_handle, static_cast<ULONG>(view_access_),
++    data_ = MapViewOfFileFromApp(mapping_handle, static_cast<ULONG>(view_access),
+                                  static_cast<ULONG64>(aligned_offset), aligned_length);
+ #endif
+     if (!data_) {
+diff --git a/src/base/platform/file_win.cpp b/src/base/platform/file_win.cpp
+index 4b8bc43..0e82950 100644
+--- a/src/base/platform/file_win.cpp
++++ b/src/base/platform/file_win.cpp
+@@ -7,7 +7,11 @@
+ 
+ #include "../platform_win.h"
+ 
++#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+ #include <shlobj.h>
++#else
++#include <winrt/Windows.Storage.h>
++#endif
+ 
+ #include <rex/string/text.h>
+ 
+@@ -51,6 +55,36 @@ std::filesystem::path GetLibraryFolder() {
+   return GetExecutableFolder();
+ }
+ 
++#if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
++// UWP: the package's LocalState folder is the only writable place that survives an update.
++namespace {
++std::filesystem::path GetLocalStateFolder() {
++  try {
++    return std::filesystem::path(
++        std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path()));
++  } catch (...) {
++    return {};
++  }
++}
++}  // namespace
++
++std::filesystem::path GetUserFolder() {
++  return GetLocalStateFolder();
++}
++
++bool IsPackagedApp() {
++  return true;
++}
++
++std::filesystem::path GetUserConfigFolder(std::string_view app_name) {
++  const std::string name = SanitizeFolderName(app_name, {});
++  const std::filesystem::path result = GetLocalStateFolder();
++  if (name.empty() || result.empty()) {
++    return {};
++  }
++  return result / string::to_path(name);
++}
++#else
+ std::filesystem::path GetUserFolder() {
+   std::filesystem::path result;
+   PWSTR path = nullptr;
+@@ -78,6 +112,7 @@ std::filesystem::path GetUserConfigFolder(std::string_view app_name) {
+   CoTaskMemFree(path);
+   return result.empty() ? result : result / string::to_path(name);
+ }
++#endif
+ 
+ bool IsDirectoryWritable(const std::filesystem::path& dir) {
+   std::error_code ec;
+diff --git a/src/base/platform_win.h b/src/base/platform_win.h
+index 4117616..5ed0102 100644
+--- a/src/base/platform_win.h
++++ b/src/base/platform_win.h
+@@ -19,15 +19,29 @@
+ #endif
+ 
+ #include <windows.h>
+-#include <windowsx.h>
+ 
+ #include <ObjBase.h>
+ #include <SDKDDKVer.h>
++#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
++#include <windowsx.h>
+ #include <dwmapi.h>
+ #include <shellapi.h>
+ #include <shlwapi.h>
+ #include <shobjidl.h>
+ #include <tpcshrd.h>
++#else
++// UWP app partition. These are exported by kernel32 and listed in WindowsApp.lib (checked against
++// the Windows SDK 10.0.26100 import library), but the SDK headers only declare them for desktop.
++extern "C" {
++WINBASEAPI PVOID WINAPI AddVectoredExceptionHandler(ULONG First,
++                                                    PVECTORED_EXCEPTION_HANDLER Handler);
++WINBASEAPI ULONG WINAPI RemoveVectoredExceptionHandler(PVOID Handle);
++WINBASEAPI BOOL WINAPI SetThreadContext(HANDLE hThread, const CONTEXT* lpContext);
++WINBASEAPI BOOL WINAPI SetThreadStackGuarantee(PULONG StackSizeInBytes);
++}
++#endif
++#include "win_app_compat.h"
++
+ #undef DeleteBitmap
+ #undef DeleteFile
+ #undef GetFirstChild
+diff --git a/src/base/process_lifecycle.cpp b/src/base/process_lifecycle.cpp
+index 4b6adc0..c171e85 100644
+--- a/src/base/process_lifecycle.cpp
++++ b/src/base/process_lifecycle.cpp
+@@ -18,7 +18,7 @@ std::atomic<IInterfaceFactory*> g_api_factory{nullptr};
+ 
+ namespace detail {
+ 
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_WIN32 && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+ void BeginTimerResolution() {
+   timeBeginPeriod(1);
+ }
+diff --git a/src/base/relaunch_win.cpp b/src/base/relaunch_win.cpp
+index 08182d6..03240b3 100644
+--- a/src/base/relaunch_win.cpp
++++ b/src/base/relaunch_win.cpp
+@@ -46,6 +46,13 @@ void AppendQuoted(std::wstring& command, std::wstring_view arg) {
+ 
+ Result<void> Spawn(const std::filesystem::path& exe, std::span<const std::string> args,
+                    const std::filesystem::path& working_directory) {
++#if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
++  // A UWP app cannot start processes; a restart goes through the system (CoreApplication).
++  (void)exe;
++  (void)args;
++  (void)working_directory;
++  return Err<void>(ErrorCategory::kPlatform, "relaunch is not available to a UWP app");
++#endif
+   std::wstring command = detail::BuildCommandLine(exe.wstring(), args);
+   STARTUPINFOW startup{};
+   startup.cb = sizeof(startup);
+@@ -56,7 +63,9 @@ Result<void> Spawn(const std::filesystem::path& exe, std::span<const std::string
+     return Err<void>(ErrorCategory::kPlatform,
+                      std::format("CreateProcessW failed ({})", GetLastError()));
+   }
++#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+   AllowSetForegroundWindow(process.dwProcessId);
++#endif
+   CloseHandle(process.hThread);
+   CloseHandle(process.hProcess);
+   return Ok();
+diff --git a/src/base/system_win.cpp b/src/base/system_win.cpp
+index 0e79fff..c4af9fb 100644
+--- a/src/base/system_win.cpp
++++ b/src/base/system_win.cpp
+@@ -23,7 +23,16 @@ void ShowMessageBox(MessageType type, std::string_view message) {
+       break;
+   }
+   auto wide = rex::string::ToUTF16(message);
++#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+   ::MessageBoxW(nullptr, reinterpret_cast<const wchar_t*>(wide.c_str()), title, flags);
++#else
++  // UWP has no synchronous message box; the text goes to the debugger output and the log.
++  (void)flags;
++  ::OutputDebugStringW(title);
++  ::OutputDebugStringW(L": ");
++  ::OutputDebugStringW(reinterpret_cast<const wchar_t*>(wide.c_str()));
++  ::OutputDebugStringW(L"\n");
++#endif
+ }
+ 
+ }  // namespace rex
+diff --git a/src/base/win_app_compat.h b/src/base/win_app_compat.h
+new file mode 100644
+index 0000000..cbbdd34
+--- /dev/null
++++ b/src/base/win_app_compat.h
+@@ -0,0 +1,58 @@
++/**
++ * @file        base/win_app_compat.h
++ *
++ * @brief       Shims for the UWP app partition (Xbox Developer Mode). Desktop builds see nothing.
++ *
++ * The Windows SDK headers hide some Win32 functions outside the desktop partition. The ones a UWP
++ * app may not call get an equivalent built on functions it may call, under the same name, so the
++ * call sites stay as they are.
++ */
++
++#pragma once
++
++#include <windows.h>
++
++#if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
++
++/** CreateFileW through CreateFile2, which the app partition allows. */
++inline HANDLE CreateFileW(LPCWSTR file_name, DWORD desired_access, DWORD share_mode,
++                          LPSECURITY_ATTRIBUTES security_attributes, DWORD creation_disposition,
++                          DWORD flags_and_attributes, HANDLE template_file) {
++  CREATEFILE2_EXTENDED_PARAMETERS params = {};
++  params.dwSize = sizeof(params);
++  params.dwFileAttributes = flags_and_attributes & 0x0000FFFF;
++  params.dwFileFlags = flags_and_attributes & 0xFFF00000;
++  params.dwSecurityQosFlags = flags_and_attributes & 0x000F0000;
++  params.lpSecurityAttributes = security_attributes;
++  params.hTemplateFile = template_file;
++  return CreateFile2(file_name, desired_access, share_mode, creation_disposition, &params);
++}
++
++/** GetFileSize through GetFileSizeEx. */
++inline DWORD GetFileSize(HANDLE file, LPDWORD size_high) {
++  LARGE_INTEGER size;
++  if (!GetFileSizeEx(file, &size)) {
++    if (size_high) {
++      *size_high = 0;
++    }
++    return INVALID_FILE_SIZE;
++  }
++  if (size_high) {
++    *size_high = static_cast<DWORD>(size.QuadPart >> 32);
++  }
++  return static_cast<DWORD>(size.QuadPart);
++}
++
++/**
++ * PulseEvent is not exported to apps. Set then reset releases the threads waiting at that moment
++ * on an auto-reset event and, for a manual-reset event, the waiters the scheduler wakes before the
++ * reset, which is how emulators on UWP replace it.
++ */
++inline BOOL PulseEvent(HANDLE event) {
++  if (!SetEvent(event)) {
++    return FALSE;
++  }
++  return ResetEvent(event);
++}
++
++#endif
+diff --git a/src/filesystem/host_file_win.cpp b/src/filesystem/host_file_win.cpp
+index 7d0e758..7caf4e6 100644
+--- a/src/filesystem/host_file_win.cpp
++++ b/src/filesystem/host_file_win.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include <windows.h>
+ 
++#include "base/win_app_compat.h"
++
+ #include <rex/filesystem/file_system_error.h>
+ #include <rex/filesystem/file_open.h>
+ #include <rex/logging/log_category.h>
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 43e9da8..0e87376 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -176,6 +176,7 @@ rexgpu_xenos_library(
+ target_compile_definitions(rexgpu-xenos-null PRIVATE REX_GPU_XENOS_STATIC)
+ target_link_libraries(rexgpu-xenos-null PRIVATE rexgpu-xenos-base)
+ 
++if (REXGLUE_VULKAN)
+ rexgpu_xenos_library(
+   rexgpu-xenos-vulkan gpu-xenos-vulkan "ReXGlue Xenos GPU emulation on Vulkan"
+   ${REXGPU_XENOS_VULKAN_ALL}
+@@ -204,6 +205,7 @@ if (REXGLUE_VR_OPENXR)
+   target_compile_definitions(rexgpu-xenos-vulkan PRIVATE REXGLUE_VR_OPENXR=1)
+   target_link_libraries(rexgpu-xenos-vulkan PRIVATE openxr_loader)
+ endif ()
++endif ()
+ 
+ if (REXGLUE_GPU_D3D12)
+   rexgpu_xenos_library(
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+index 395cf66..caab858 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+@@ -45,6 +45,7 @@ gpu::Surface::TypeFlags D3D12Presenter::GetSupportedSurfaceTypes() const {
+ #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP | WINAPI_PARTITION_GAMES)
+   types |= gpu::Surface::kTypeFlagWin32HWND;
+ #endif
++  types |= gpu::Surface::kTypeFlagWinRTCoreWindow;
+   return types;
+ }
+ 
+@@ -137,6 +138,18 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
+         dxgi_factory->MakeWindowAssociation(surface_hwnd, DXGI_MWA_NO_ALT_ENTER);
+       } break;
+ #endif
++      case gpu::Surface::kTypeIndexWinRTCoreWindow: {
++        // GetHWND carries the CoreWindow's IUnknown for this surface type. CoreWindow swap chains
++        // do not support DXGI_SCALING_NONE.
++        auto* core_window =
++            static_cast<IUnknown*>(static_cast<const gpu::NativeSurface&>(new_surface).GetHWND());
++        swap_chain_desc.Scaling = DXGI_SCALING_STRETCH;
++        if (FAILED(dxgi_factory->CreateSwapChainForCoreWindow(
++                direct_queue, core_window, &swap_chain_desc, nullptr, &swap_chain_1))) {
++          REXUI_FAIL(SurfacePaintConnectResult::kFailure,
++                     "D3D12Presenter: Failed to create a swap chain for the CoreWindow");
++        }
++      } break;
+       default:
+         REX_UNHANDLED_CASE(surface_type);
+         REXUI_FAIL(SurfacePaintConnectResult::kFailureSurfaceUnusable,
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index 939c8fd..12343e1 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -709,12 +709,14 @@ void Presenter::UpdateSurfaceMonitorFromUIThread(
+   // A non null monitor requires surface_ (implying host_), so closing a window clears it.
+ #if REX_PLATFORM_WIN32
+   HMONITOR surface_new_win32_monitor = nullptr;
++#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+   if (surface_ && surface_->GetType() == gpu::Surface::kTypeIndexWin32HWND) {
+     HWND hwnd = static_cast<HWND>(static_cast<const gpu::NativeSurface*>(surface_)->GetHWND());
+     if (hwnd) {
+       surface_new_win32_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+     }
+   }
++#endif
+   if (old_monitor_potentially_disconnected || surface_win32_monitor_ != surface_new_win32_monitor) {
+     surface_win32_monitor_ = surface_new_win32_monitor;
+     if (dxgi_ui_tick_factory_ && !dxgi_ui_tick_factory_->IsCurrent()) {
+diff --git a/src/gpu/xenos/host/surface.cpp b/src/gpu/xenos/host/surface.cpp
+index e902a8a..9913053 100644
+--- a/src/gpu/xenos/host/surface.cpp
++++ b/src/gpu/xenos/host/surface.cpp
+@@ -18,6 +18,8 @@ Surface::TypeIndex NativeSurface::GetType() const {
+       return kTypeIndexXCBWindow;
+     case NativeWindow::Type::kCocoa:
+       return kTypeIndexCAMetalLayer;
++    case NativeWindow::Type::kCoreWindow:
++      return kTypeIndexWinRTCoreWindow;
+     default:
+       return kTypeIndexWin32HWND;
+   }
+diff --git a/src/gpu/xenos/host/surface.h b/src/gpu/xenos/host/surface.h
+index 00cbec2..0093594 100644
+--- a/src/gpu/xenos/host/surface.h
++++ b/src/gpu/xenos/host/surface.h
+@@ -36,6 +36,7 @@ class Surface : public rex::NonCopyable {
+     kTypeIndexXCBWindow,
+     kTypeIndexWin32HWND,
+     kTypeIndexCAMetalLayer, /**< Presented via MoltenVK with VK_EXT_metal_surface. */
++    kTypeIndexWinRTCoreWindow, /**< UWP CoreWindow (Xbox Developer Mode), D3D12 only. */
+   };
+   /** Bit mask of `TypeIndex` values, 1 bit per surface type. */
+   using TypeFlags = u32;
+@@ -44,6 +45,7 @@ class Surface : public rex::NonCopyable {
+     kTypeFlagXCBWindow = static_cast<TypeFlags>(1) << kTypeIndexXCBWindow,
+     kTypeFlagWin32HWND = static_cast<TypeFlags>(1) << kTypeIndexWin32HWND,
+     kTypeFlagCAMetalLayer = static_cast<TypeFlags>(1) << kTypeIndexCAMetalLayer,
++    kTypeFlagWinRTCoreWindow = static_cast<TypeFlags>(1) << kTypeIndexWinRTCoreWindow,
+   };
+ 
+   virtual ~Surface() = default;
+diff --git a/src/hid/CMakeLists.txt b/src/hid/CMakeLists.txt
+index 268e65d..4e69250 100644
+--- a/src/hid/CMakeLists.txt
++++ b/src/hid/CMakeLists.txt
+@@ -33,7 +33,9 @@ endforeach ()
+ rex_target_pch(rexhid-objects)
+ rexglue_add_version_resource(rexhid DESCRIPTION "ReXGlue input")
+ 
+-add_subdirectory(sdl3)
++if (REXGLUE_SDL3)
++  add_subdirectory(sdl3)
++endif ()
+ if (WIN32)
+   add_subdirectory(xinput)
+ endif ()
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index 5185079..a2073bc 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -45,4 +45,6 @@ endforeach ()
+ rex_target_pch(rexui-objects)
+ rexglue_add_version_resource(rexui DESCRIPTION "ReXGlue UI")
+ 
+-add_subdirectory(sdl3)
++if (REXGLUE_SDL3)
++  add_subdirectory(sdl3)
++endif ()
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index 32d57aa..74814ad 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -42,10 +42,14 @@ set(REQUIRED_SUBMODULES
+     xxHash
+     spdlog
+     imgui
+-    sdl3
+ )
+ 
+-list(APPEND REQUIRED_SUBMODULES glslang)
++if (REXGLUE_SDL3)
++  list(APPEND REQUIRED_SUBMODULES sdl3)
++endif ()
++if (REXGLUE_VULKAN)
++  list(APPEND REQUIRED_SUBMODULES glslang)
++endif ()
+ 
+ if (REXGLUE_ENABLE_TRACY)
+   list(APPEND REQUIRED_SUBMODULES tracy)
+@@ -182,6 +186,7 @@ target_compile_options(disasm PRIVATE -w)
+ # Vulkan dependencies (only when Vulkan backend is enabled)
+ #=============================================================================
+ 
++if (REXGLUE_VULKAN)
+ # Vulkan headers, VMA, the loader and MoltenVK all come from the Vulkan SDK. The loader and
+ # MoltenVK stay runtime loaded; no Vulkan implementation is linked into rexglue itself.
+ set(REXGLUE_VULKAN_MIN_VERSION 1.4.313)
+@@ -205,10 +210,12 @@ find_path(
+ )
+ add_library(rex-vma INTERFACE)
+ target_include_directories(rex-vma SYSTEM INTERFACE $<BUILD_INTERFACE:${REXGLUE_VMA_INCLUDE_DIR}>)
++endif ()
+ 
+ #=============================================================================
+ # SDL3 - Cross-platform media layer
+ #=============================================================================
++if (REXGLUE_SDL3)
+ set(SDL_INSTALL ON)
+ set(SDL_SHARED ON)
+ set(SDL_STATIC OFF)
+@@ -273,6 +280,7 @@ foreach (sdl_target SDL3-static SDL3-shared SDL3_test SDL_uclibc)
+     target_compile_options(${sdl_target} PRIVATE -w)
+   endif ()
+ endforeach ()
++endif ()
+ 
+ #=============================================================================
+ # DXC API headers (vendored from DirectXShaderCompiler, runtime-loaded)
+@@ -287,6 +295,7 @@ endif ()
+ #=============================================================================
+ # SPIR-V toolchain (only when Vulkan backend is enabled)
+ #=============================================================================
++if (REXGLUE_VULKAN)
+ # glslang/SPIRV - SPIR-V code generation for shader translation
+ set(ENABLE_GLSLANG_BINARIES OFF)
+ set(ENABLE_SPVREMAPPER OFF)
+@@ -314,6 +323,7 @@ rexglue_set_folder_recursive(${CMAKE_CURRENT_SOURCE_DIR}/glslang "thirdparty/gls
+ if (NOT TARGET glslang::SPIRV)
+   add_library(glslang::SPIRV ALIAS SPIRV)
+ endif ()
++endif ()
+ 
+ #=============================================================================
+ # Catch2 - Test framework (only when tests are enabled, not part of SDK install)

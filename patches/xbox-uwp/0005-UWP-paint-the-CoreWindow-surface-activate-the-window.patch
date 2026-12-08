@@ -1,0 +1,143 @@
+UWP: paint the CoreWindow surface; activate the window; push the initial size
+
+Nothing was ever presented in a CoreWindow (Windows UWP and the console): the presenter treats a
+surface with no monitor as off screen, and the monitor comes from the HWND, which a CoreWindow does
+not have. A CoreWindow surface now counts as on screen. Also: Activate the CoreWindow before the
+title starts (the splash stays until then), and hand the current window size to a resize handler
+set after the window opened. Diagnostic log lines in the presenter mark each change of paint state.
+
+ src/app/uwp_entry.cpp                     |  5 +++++
+ src/gpu/xenos/host/presenter.cpp          | 24 +++++++++++++++++++++++
+ src/gpu/xenos/host/xenos_presentation.cpp | 13 ++++++++++++
+ src/ui/ui_event.cpp                       |  7 +++++++
+ 4 files changed, 49 insertions(+)
+
+diff --git a/src/app/uwp_entry.cpp b/src/app/uwp_entry.cpp
+index 4a4420f..796dda0 100644
+--- a/src/app/uwp_entry.cpp
++++ b/src/app/uwp_entry.cpp
+@@ -94,6 +94,11 @@ struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFramewo
+     // Deliver the activation before the title starts its own initialization.
+     wuc::CoreWindow::GetForCurrentThread().Dispatcher().ProcessEvents(
+         wuc::CoreProcessEventsOption::ProcessAllIfPresent);
++    // The splash screen covers the window until Activate is called. The Activated handler may not
++    // have run yet (the event can arrive after the ProcessEvents above), and a window left behind
++    // the splash shows nothing on Windows or on the console, so activate it here too; a second
++    // Activate is harmless.
++    wuc::CoreWindow::GetForCurrentThread().Activate();
+     const std::wstring folder = LocalFolder();
+     RedirectStandardStreams(folder);
+     LoadTestEnvironment(folder);
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index 12343e1..c413091 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -141,8 +141,20 @@ void Presenter::OnSurfaceResizeFromUIThread() {
+ }
+ 
+ void Presenter::PaintFromUIThread(bool force_paint) {
++  // Diagnostics for the UWP black screen (2026-12-06): one line per change of what blocks a paint.
++  static int diag_last = -1;
++  static u64 diag_count = 0;
++  ++diag_count;
++  const auto diag = [&](int code, const char* what) {
++    if (code != diag_last) {
++      REXGPU_INFO("presenter diag #{}: {} (connection state {})", diag_count, what,
++                  static_cast<int>(surface_paint_connection_state_));
++      diag_last = code;
++    }
++  };
+   // The monitor check is explicit because UI frame rate limiting may be tied to OS monitor signals.
+   if (!IsSurfaceOnMonitorFromUIThread()) {
++    diag(1, "surface not on a monitor");
+     return;
+   }
+ 
+@@ -180,13 +192,20 @@ void Presenter::PaintFromUIThread(bool force_paint) {
+       WaitForUITickFromUIThread();
+ 
+       paint_result = PaintAndPresent(draw_ui);
++      diag(10 + static_cast<int>(paint_result), "painted, see result code");
++      if (diag_count % 600 == 1) {
++        REXGPU_INFO("presenter diag #{}: paint result {}", diag_count, static_cast<int>(paint_result));
++      }
+       if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+         request_repaint_immediately = true;
+       }
+     }
+     if (surface_paint_connection_state_ != SurfacePaintConnectionState::kConnectedPaintable) {
++      diag(2, "connection not paintable");
+       SetPaintModeFromUIThread(PaintMode::kNone);
+     }
++  } else {
++    diag(3, "nothing to paint (no force, no UI, no request)");
+   }
+ 
+   // The connection state may be owned by the guest output thread here, so check only the mode.
+@@ -760,6 +779,11 @@ bool Presenter::IsSurfaceOnMonitorFromUIThread() const {
+     return false;
+   }
+ #if REX_PLATFORM_WIN32
++  // A CoreWindow (UWP, Xbox) has no HWND to find its monitor from, so the monitor stays null; the
++  // window is always shown, and treating it as off screen meant nothing was ever painted.
++  if (surface_->GetType() == gpu::Surface::kTypeIndexWinRTCoreWindow) {
++    return true;
++  }
+   return surface_win32_monitor_ != nullptr;
+ #else
+   return true;
+diff --git a/src/gpu/xenos/host/xenos_presentation.cpp b/src/gpu/xenos/host/xenos_presentation.cpp
+index 92b5ace..1f7c89d 100644
+--- a/src/gpu/xenos/host/xenos_presentation.cpp
++++ b/src/gpu/xenos/host/xenos_presentation.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include <utility>
+ 
++#include <rex/logging/log_category.h>
++
+ #include <imgui.h>
+ 
+ #include "gpu/xenos/host/immediate_drawer.h"
+@@ -51,12 +53,23 @@ void XenosPresentation::Resize(u32 width, u32 height) {
+ bool XenosPresentation::ConnectToWindow() {
+   u32 width = 0;
+   u32 height = 0;
++  // Diagnostics for the UWP black screen (2026-12-06): log each change of the connection state.
++  static int last_state = -1;
+   if (!surface_.GetSize(width, height)) {
++    if (last_state != 0) {
++      REXGPU_INFO("presentation: surface has no size yet");
++      last_state = 0;
++    }
+     return false;
+   }
+   if (!attached_) {
+     attached_ = presenter_->Attach(this, &surface_);
+   }
++  const int state = attached_ ? 2 : 1;
++  if (state != last_state) {
++    REXGPU_INFO("presentation: surface {}x{}, attached {}", width, height, attached_);
++    last_state = state;
++  }
+   return attached_;
+ }
+ 
+diff --git a/src/ui/ui_event.cpp b/src/ui/ui_event.cpp
+index 710d014..01b3231 100644
+--- a/src/ui/ui_event.cpp
++++ b/src/ui/ui_event.cpp
+@@ -253,6 +253,13 @@ bool UISystem::RunFrame(u32 timeout_ms) {
+ 
+ void UISystem::SetResizeHandler(MoveOnlyFunction<void(u32, u32)> handler) {
+   state_->resize_handler = std::move(handler);
++  // A window that opened before the handler was set already reported its size. SDL sends another
++  // resize when it shows the window, a CoreWindow does not, and without this the surface stays 0x0
++  // and nothing is ever presented.
++  if (state_->resize_handler && state_->window_open && state_->window_width &&
++      state_->window_height) {
++    state_->resize_handler(state_->window_width, state_->window_height);
++  }
+ }
+ 
+ void UISystem::SetCloseHandler(MoveOnlyFunction<void()> handler) {

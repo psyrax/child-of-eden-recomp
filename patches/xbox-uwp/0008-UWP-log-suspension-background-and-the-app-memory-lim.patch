@@ -1,0 +1,93 @@
+UWP: log suspension, background and the app memory limit to stderr
+
+On the console the process stopped mid level with no crash report. Suspending/Resuming,
+background transitions, AppMemoryUsageLimit at start, on change and every 30 s go to stderr so
+the next stop says whether it was PLM or the memory limit.
+
+ src/app/uwp_entry.cpp | 53 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/src/app/uwp_entry.cpp b/src/app/uwp_entry.cpp
+index 796dda0..62e40b8 100644
+--- a/src/app/uwp_entry.cpp
++++ b/src/app/uwp_entry.cpp
+@@ -9,12 +9,15 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <fstream>
++#include <chrono>
+ #include <string>
++#include <thread>
+ 
+ #include <winrt/Windows.ApplicationModel.Activation.h>
+ #include <winrt/Windows.ApplicationModel.Core.h>
+ #include <winrt/Windows.Foundation.h>
+ #include <winrt/Windows.Storage.h>
++#include <winrt/Windows.System.h>
+ #include <winrt/Windows.UI.Core.h>
+ 
+ namespace rex::app::detail {
+@@ -76,6 +79,55 @@ void LoadTestEnvironment(const std::wstring& folder) {
+   }
+ }
+ 
++/** Current app memory use and limit in MB, as the system enforces them (Windows.System.MemoryManager). */
++void LogMemory(const char* when) {
++  try {
++    namespace ws = winrt::Windows::System;
++    std::fprintf(stderr, "[uwp] memory %s: usage %llu MB, limit %llu MB, level %d\n", when,
++                 static_cast<unsigned long long>(ws::MemoryManager::AppMemoryUsage() >> 20),
++                 static_cast<unsigned long long>(ws::MemoryManager::AppMemoryUsageLimit() >> 20),
++                 static_cast<int>(ws::MemoryManager::AppMemoryUsageLevel()));
++  } catch (const winrt::hresult_error&) {
++  }
++}
++
++/**
++ * Lifecycle diagnostics: on the console the process once stopped mid level with no crash report.
++ * Suspension and memory limit changes are logged to stderr (unbuffered) so the next stop says why.
++ */
++void WatchLifecycle() {
++  namespace ws = winrt::Windows::System;
++  wamc::CoreApplication::Suspending([](const auto&, const auto&) {
++    std::fputs("[uwp] lifecycle: suspending\n", stderr);
++    LogMemory("at suspend");
++  });
++  wamc::CoreApplication::Resuming([](const auto&, const auto&) {
++    std::fputs("[uwp] lifecycle: resuming\n", stderr);
++  });
++  wamc::CoreApplication::EnteredBackground([](const auto&, const auto&) {
++    std::fputs("[uwp] lifecycle: entered background\n", stderr);
++  });
++  wamc::CoreApplication::LeavingBackground([](const auto&, const auto&) {
++    std::fputs("[uwp] lifecycle: leaving background\n", stderr);
++  });
++  try {
++    ws::MemoryManager::AppMemoryUsageLimitChanging(
++        [](const auto&, const ws::AppMemoryUsageLimitChangingEventArgs& args) {
++          std::fprintf(stderr, "[uwp] memory limit changing: %llu MB -> %llu MB\n",
++                       static_cast<unsigned long long>(args.OldLimit() >> 20),
++                       static_cast<unsigned long long>(args.NewLimit() >> 20));
++        });
++  } catch (const winrt::hresult_error&) {
++  }
++  LogMemory("at start");
++  std::thread([] {
++    for (;;) {
++      std::this_thread::sleep_for(std::chrono::seconds(30));
++      LogMemory("every 30 s");
++    }
++  }).detach();
++}
++
+ struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFrameworkView> {
+   View(int (*body)(), int* result) : body_(body), result_(result) {}
+ 
+@@ -102,6 +154,7 @@ struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFramewo
+     const std::wstring folder = LocalFolder();
+     RedirectStandardStreams(folder);
+     LoadTestEnvironment(folder);
++    WatchLifecycle();
+     *result_ = body_();
+   }
+ 

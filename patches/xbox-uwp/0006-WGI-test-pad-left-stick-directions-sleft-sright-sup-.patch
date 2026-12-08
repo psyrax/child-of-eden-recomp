@@ -1,0 +1,84 @@
+WGI test pad: left stick directions (sleft/sright/sup/sdown) in EDEN_PAD_SCRIPT
+
+ src/hid/wgi/wgi_input_driver.cpp | 32 +++++++++++++++++++++-----------
+ 1 file changed, 21 insertions(+), 11 deletions(-)
+
+diff --git a/src/hid/wgi/wgi_input_driver.cpp b/src/hid/wgi/wgi_input_driver.cpp
+index 8384087..a4f5a07 100644
+--- a/src/hid/wgi/wgi_input_driver.cpp
++++ b/src/hid/wgi/wgi_input_driver.cpp
+@@ -98,14 +98,17 @@ i16 ToThumb(double value) {
+ 
+ /**
+  * Test pad, same format as the SDL3 driver's: EDEN_PAD_SCRIPT="ms:button:duration_ms,..." with ms
+- * counted from driver start. Buttons: start, a, b, x, y, up, down, left, right. When set, the
+- * scripted pad takes slot 0 and real pads take the slots after it.
++ * counted from driver start. Buttons: start, a, b, x, y, up, down, left, right; the left stick
++ * pushed fully with sleft, sright, sup, sdown. When set, the scripted pad takes slot 0 and real
++ * pads take the slots after it.
+  */
+ struct PadScript {
+   struct Step {
+     u64 at;
+     u64 until;
+     u16 button;
++    i16 lx = 0;
++    i16 ly = 0;
+   };
+   std::vector<Step> steps;
+   std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+@@ -135,28 +138,37 @@ struct PadScript {
+       else if (name == "down") button = kDpadDown;
+       else if (name == "left") button = kDpadLeft;
+       else if (name == "right") button = kDpadRight;
+-      if (!button) {
++      i16 lx = 0;
++      i16 ly = 0;
++      if (name == "sleft") lx = -32767;
++      else if (name == "sright") lx = 32767;
++      else if (name == "sup") ly = 32767;
++      else if (name == "sdown") ly = -32767;
++      if (!button && !lx && !ly) {
+         continue;
+       }
+       const u64 at = std::strtoull(item.c_str(), nullptr, 10);
+-      script.steps.push_back({at, at + std::strtoull(item.c_str() + c2 + 1, nullptr, 10), button});
++      script.steps.push_back(
++          {at, at + std::strtoull(item.c_str() + c2 + 1, nullptr, 10), button, lx, ly});
+     }
+     return script;
+   }
+ 
+   bool Active() const { return !steps.empty(); }
+ 
+-  u16 Buttons() const {
++  PadState State() const {
+     const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - start)
+                                          .count());
+-    u16 down = 0;
++    PadState state;
+     for (const Step& step : steps) {
+       if (now >= step.at && now < step.until) {
+-        down |= step.button;
++        state.buttons |= step.button;
++        if (step.lx) state.thumb_lx = step.lx;
++        if (step.ly) state.thumb_ly = step.ly;
+       }
+     }
+-    return down;
++    return state;
+   }
+ };
+ 
+@@ -231,9 +243,7 @@ class WgiInputDriver final : public IInputDriver {
+ 
+   [[nodiscard]] Result<PadState> GetDeviceState(PadDeviceID id) override {
+     if (IsScripted(id)) {
+-      PadState state;
+-      state.buttons = script_.Buttons();
+-      return state;
++      return script_.State();
+     }
+     const wgi::Gamepad pad = PadFor(id);
+     if (!pad) {

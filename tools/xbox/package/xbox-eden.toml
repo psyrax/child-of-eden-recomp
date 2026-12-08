@@ -1,0 +1,24 @@
+# Settings for the console (uploaded to LocalState\eden\eden.toml through the Device Portal).
+# Same GPU settings as tools\win\uwp-measure.ps1 uses on Windows, plus the console-only ones.
+# game_root is not set: the SDK falls back to the game folder inside the installed package.
+
+[gpu]
+driver = 'd3d12'
+resolution_scale_x = 1
+resolution_scale_y = 1
+
+[gpu.xenos]
+allow_invalid_fetch_constants = true
+readback_memexport = true
+readback_memexport_lazy = true
+clear_memory_page_state = false
+
+[gpu.d3d12]
+# The console's driver breaks into the debugger on UpdateTileMappings (2026-12-06, crash in
+# umd12ddi_arden.dll called from D3D12SharedMemory::AllocateSparseHostGPUMemoryRange).
+tiled_shared_memory = false
+
+[app]
+# Shader and pipeline storage (LocalState\eden\cache): stored pipelines are created at startup in
+# background threads. Uninstalling the app deletes it, so update the package version instead.
+cache_root = '{app.root}/cache'

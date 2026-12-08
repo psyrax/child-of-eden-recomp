@@ -1,0 +1,49 @@
+UWP: with no game_root setting, use the game folder inside the installed package
+
+On the console the install path is not known in advance, so the packaged game\ folder is the default.
+
+ src/app/title_app.cpp | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/src/app/title_app.cpp b/src/app/title_app.cpp
+index 185db32..493ecf8 100644
+--- a/src/app/title_app.cpp
++++ b/src/app/title_app.cpp
+@@ -23,6 +23,10 @@
+ #include <objbase.h>
+ #include <shellapi.h>
+ #endif
++#if REX_PLATFORM_UWP
++#include <winrt/Windows.ApplicationModel.h>
++#include <winrt/Windows.Storage.h>
++#endif
+ 
+ namespace rex {
+ namespace app::detail {
+@@ -115,7 +119,25 @@ Result<void> TitleApp::LaunchTitle() {
+     return Fail("title", Error(ErrorCategory::kRuntime, std::string(message)));
+   };
+   rex::kernel::TitleRuntime& title = state_->runtime;
+-  const std::filesystem::path game_root = title.GetTitlePaths().game_root.Get();
++  std::filesystem::path game_root = title.GetTitlePaths().game_root.Get();
++#if REX_PLATFORM_UWP
++  // On a console the install folder is not known in advance: with no setting, use the game folder
++  // packaged next to the executable.
++  if (game_root.empty()) {
++    try {
++      const std::filesystem::path packaged =
++          std::filesystem::path(std::wstring(
++              winrt::Windows::ApplicationModel::Package::Current().InstalledLocation().Path())) /
++          "game";
++      if (std::filesystem::is_directory(packaged)) {
++        if (title.GetTitlePaths().game_root.Set(packaged)) {
++          game_root = packaged;
++        }
++      }
++    } catch (const winrt::hresult_error&) {
++    }
++  }
++#endif
+   if (game_root.empty()) {
+     return failure("--game_data_root was not provided");
+   }

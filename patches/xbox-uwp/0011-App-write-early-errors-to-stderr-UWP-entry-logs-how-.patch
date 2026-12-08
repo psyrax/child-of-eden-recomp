@@ -1,0 +1,73 @@
+App: write early errors to stderr; UWP entry logs how the title ends
+
+A broken eden.toml made the UWP app exit with 1 before the log file existed, leaving no trace.
+ReportError now also writes to stderr (redirected to LocalState on UWP), and the UWP entry logs
+the title's exit code and any escaping exception.
+
+ src/app/app.cpp       |  3 +++
+ src/app/uwp_entry.cpp | 24 +++++++++++++++++++++---
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/src/app/app.cpp b/src/app/app.cpp
+index 211afed..41088ed 100644
+--- a/src/app/app.cpp
++++ b/src/app/app.cpp
+@@ -303,6 +303,9 @@ void App::OnRelease() {}
+ 
+ void App::ReportError(std::string_view message) {
+   REXLOG_ERROR("{}", message);
++  // Early failures come before the log file exists; stderr keeps them (redirected on UWP).
++  std::fprintf(stderr, "error: %.*s\n", static_cast<int>(message.size()), message.data());
++  std::fflush(stderr);
+ }
+ 
+ platform::CrashReporterOptions App::GetCrashOptions() {
+diff --git a/src/app/uwp_entry.cpp b/src/app/uwp_entry.cpp
+index bcdf05a..4ca0792 100644
+--- a/src/app/uwp_entry.cpp
++++ b/src/app/uwp_entry.cpp
+@@ -10,6 +10,7 @@
+ #include <cstdlib>
+ #include <fstream>
+ #include <chrono>
++#include <exception>
+ #include <string>
+ #include <thread>
+ 
+@@ -141,8 +142,15 @@ struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFramewo
+   void SetWindow(const wuc::CoreWindow&) {
+     // On Xbox, B is the system Back button: unhandled, it sends the app to the background and the
+     // system suspends it (seen 2026-12-07, B to trigger Euphoria). The title reads B itself.
+-    wuc::SystemNavigationManager::GetForCurrentView().BackRequested(
+-        [](const auto&, const wuc::BackRequestedEventArgs& args) { args.Handled(true); });
++    std::fputs("[uwp] SetWindow\n", stderr);
++    try {
++      wuc::SystemNavigationManager::GetForCurrentView().BackRequested(
++          [](const auto&, const wuc::BackRequestedEventArgs& args) { args.Handled(true); });
++      std::fputs("[uwp] Back requests handled by the app\n", stderr);
++    } catch (const winrt::hresult_error& e) {
++      std::fprintf(stderr, "[uwp] Back request handler not set: 0x%08X\n",
++                   static_cast<unsigned>(e.code()));
++    }
+   }
+ 
+   void Load(const winrt::hstring&) {}
+@@ -160,7 +168,17 @@ struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFramewo
+     RedirectStandardStreams(folder);
+     LoadTestEnvironment(folder);
+     WatchLifecycle();
+-    *result_ = body_();
++    std::fputs("[uwp] title starting\n", stderr);
++    try {
++      *result_ = body_();
++    } catch (const winrt::hresult_error& e) {
++      std::fprintf(stderr, "[uwp] title threw hresult 0x%08X\n", static_cast<unsigned>(e.code()));
++      *result_ = 1;
++    } catch (const std::exception& e) {
++      std::fprintf(stderr, "[uwp] title threw: %s\n", e.what());
++      *result_ = 1;
++    }
++    std::fprintf(stderr, "[uwp] title returned %d\n", *result_);
+   }
+ 
+   void Uninitialize() {}

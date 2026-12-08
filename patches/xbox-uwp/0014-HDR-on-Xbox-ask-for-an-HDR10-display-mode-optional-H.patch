@@ -1,0 +1,925 @@
+HDR on Xbox: ask for an HDR10 display mode, optional HDR10 (PQ) output
+
+On the console the TV stayed SDR with EDEN_HDR=1: an Xbox app must request the HDR mode itself.
+With EDEN_HDR=1 the UWP entry asks HdmiDisplayInformation for an SMPTE 2084 mode with the current
+resolution and refresh rate. EDEN_HDR_PQ=1 makes the D3D12 compose pass write HDR10 (BT.2020,
+PQ) to an R10G10B10A2 swap chain with the G2084/P2020 color space, instead of scRGB FP16.
+Tested on the Windows PC (HDR monitor): HDR10 swap chain accepted, 11% of pixels above paper white.
+
+ src/app/uwp_entry.cpp                         |  59 +++
+ src/gpu/xenos/d3d12/command_processor.cpp     |   3 +-
+ src/gpu/xenos/eden_hdr.h                      |   3 +
+ src/gpu/xenos/host/d3d12/d3d12_presenter.cpp  |  11 +-
+ src/gpu/xenos/host/d3d12/d3d12_presenter.h    |  11 +-
+ .../bytecode/d3d12_5_1/eden_hdr_compose_cs.h  | 395 ++++++++++++------
+ .../xenos/shaders/eden_hdr_compose.cs.hlsl    |  13 +-
+ 7 files changed, 348 insertions(+), 147 deletions(-)
+
+diff --git a/src/app/uwp_entry.cpp b/src/app/uwp_entry.cpp
+index 4ca0792..19217b3 100644
+--- a/src/app/uwp_entry.cpp
++++ b/src/app/uwp_entry.cpp
+@@ -10,6 +10,7 @@
+ #include <cstdlib>
+ #include <fstream>
+ #include <chrono>
++#include <cmath>
+ #include <exception>
+ #include <string>
+ #include <thread>
+@@ -17,6 +18,8 @@
+ #include <winrt/Windows.ApplicationModel.Activation.h>
+ #include <winrt/Windows.ApplicationModel.Core.h>
+ #include <winrt/Windows.Foundation.h>
++#include <winrt/Windows.Foundation.Collections.h>
++#include <winrt/Windows.Graphics.Display.Core.h>
+ #include <winrt/Windows.Storage.h>
+ #include <winrt/Windows.System.h>
+ #include <winrt/Windows.UI.Core.h>
+@@ -129,6 +132,61 @@ void WatchLifecycle() {
+   }).detach();
+ }
+ 
++/**
++ * With EDEN_HDR=1, asks the console for an HDR10 output mode with the current resolution and refresh
++ * rate. On Xbox the TV stays SDR unless the app asks (HdmiDisplayInformation); the system restores the
++ * mode when the app ends. No-op where HdmiDisplayInformation is not available (desktop Windows).
++ */
++void RequestHdrDisplayMode() {
++  const char* hdr = std::getenv("EDEN_HDR");
++  if (!hdr || *hdr != '1') {
++    return;
++  }
++  namespace wgdc = winrt::Windows::Graphics::Display::Core;
++  try {
++    const wgdc::HdmiDisplayInformation info = wgdc::HdmiDisplayInformation::GetForCurrentView();
++    if (!info) {
++      std::fputs("[uwp] hdr: no HDMI display information (not a console)\n", stderr);
++      return;
++    }
++    const wgdc::HdmiDisplayMode current = info.GetCurrentDisplayMode();
++    std::fprintf(stderr, "[uwp] hdr: current mode %ux%u %.2f Hz, SMPTE 2084 %d\n",
++                 current.ResolutionWidthInRawPixels(), current.ResolutionHeightInRawPixels(),
++                 current.RefreshRate(), current.IsSmpte2084Supported() ? 1 : 0);
++    wgdc::HdmiDisplayMode best{nullptr};
++    for (const wgdc::HdmiDisplayMode& mode : info.GetSupportedDisplayModes()) {
++      if (!mode.IsSmpte2084Supported() ||
++          mode.ResolutionWidthInRawPixels() != current.ResolutionWidthInRawPixels() ||
++          mode.ResolutionHeightInRawPixels() != current.ResolutionHeightInRawPixels()) {
++        continue;
++      }
++      if (!best || std::abs(mode.RefreshRate() - current.RefreshRate()) <
++                       std::abs(best.RefreshRate() - current.RefreshRate())) {
++        best = mode;
++      }
++    }
++    if (!best) {
++      std::fputs("[uwp] hdr: the display offers no HDR10 mode at this resolution\n", stderr);
++      return;
++    }
++    info.RequestSetCurrentDisplayModeAsync(best, wgdc::HdmiDisplayHdrOption::Eotf2084)
++        .Completed([](const auto& op, const auto&) {
++          bool ok = false;
++          try {
++            ok = op.GetResults();
++          } catch (const winrt::hresult_error&) {
++          }
++          std::fprintf(stderr, "[uwp] hdr: HDR10 mode request %s\n", ok ? "accepted" : "refused");
++        });
++    std::fprintf(stderr, "[uwp] hdr: requesting HDR10 at %ux%u %.2f Hz\n",
++                 best.ResolutionWidthInRawPixels(), best.ResolutionHeightInRawPixels(),
++                 best.RefreshRate());
++  } catch (const winrt::hresult_error& e) {
++    std::fprintf(stderr, "[uwp] hdr: display mode request failed: 0x%08X\n",
++                 static_cast<unsigned>(e.code()));
++  }
++}
++
+ struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFrameworkView> {
+   View(int (*body)(), int* result) : body_(body), result_(result) {}
+ 
+@@ -168,6 +226,7 @@ struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFramewo
+     RedirectStandardStreams(folder);
+     LoadTestEnvironment(folder);
+     WatchLifecycle();
++    RequestHdrDisplayMode();
+     std::fputs("[uwp] title starting\n", stderr);
+     try {
+       *result_ = body_();
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index d7e2949..9c50093 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -2247,7 +2247,8 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+                   std::max(eden_hdr_peak_nits_ / eden_settings.paper_white_nits, 1.0f);
+               eden_constants.gamma = 2.2f;
+               eden_constants.flags = (eden_shadow_valid ? eden_hdr::kFlagShadowValid : 0u) |
+-                                     (eden_settings.swap_rb ? eden_hdr::kFlagSwapRB : 0u);
++                                     (eden_settings.swap_rb ? eden_hdr::kFlagSwapRB : 0u) |
++                                     (eden_settings.pq ? eden_hdr::kFlagOutputPQ : 0u);
+               eden_constants.blend_lo = 2.5f / 255.0f;
+               eden_constants.blend_hi = 8.0f / 255.0f;
+               deferred_command_list_.D3DSetComputeRootSignature(
+diff --git a/src/gpu/xenos/eden_hdr.h b/src/gpu/xenos/eden_hdr.h
+index 9d71352..6438694 100644
+--- a/src/gpu/xenos/eden_hdr.h
++++ b/src/gpu/xenos/eden_hdr.h
+@@ -33,6 +33,7 @@ struct Settings {
+   f32 peak_nits = 0.0f;  // 0: the peak reported by the display.
+   bool swap_rb = false;
+   bool measure = false;  // Vulkan: SDR presentation, shadow + compose + statistics anyway.
++  bool pq = false;       // D3D12: HDR10 output (PQ, BT.2020, 10-bit swap chain) instead of scRGB.
+ };
+ 
+ inline const Settings& Get() {
+@@ -47,6 +48,7 @@ inline const Settings& Get() {
+     if (const char* v = env("EDEN_HDR_PEAK")) s.peak_nits = std::strtof(v, nullptr);
+     if (const char* v = env("EDEN_HDR_SWAP_RB")) s.swap_rb = *v == '1';
+     if (const char* v = env("EDEN_HDR_MEASURE")) s.measure = *v == '1';
++    if (const char* v = env("EDEN_HDR_PQ")) s.pq = *v == '1';
+     if (!(s.paper_white_nits > 0.0f)) s.paper_white_nits = 140.0f;
+     if (!(s.peak_nits >= 0.0f)) s.peak_nits = 0.0f;
+     return s;
+@@ -95,6 +97,7 @@ constexpr u32 kFlagShadowValid = 1u << 0;
+ constexpr u32 kFlagSwapRB = 1u << 1;
+ constexpr u32 kFlagOutputSDR = 1u << 2;    // Vulkan: write the SDR image (display-referred), not scRGB.
+ constexpr u32 kFlagFinalSwapRB = 1u << 3;  // Vulkan: the 8-bit frontbuffer view comes with red and blue swapped.
++constexpr u32 kFlagOutputPQ = 1u << 4;     // D3D12: write HDR10 (BT.2020 primaries, PQ encoded), not scRGB.
+ 
+ /** u32 slots written by the compose pass for each frame. */
+ enum StatSlot : u32 {
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+index caab858..931e9a1 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+@@ -89,7 +89,7 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
+         paint_context_.swap_chain_width = new_swap_chain_width;
+         paint_context_.swap_chain_height = new_swap_chain_height;
+         if (eden_hdr::Enabled()) {
+-          paint_context_.swap_chain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
++          paint_context_.swap_chain->SetColorSpace1(GetEdenHdrColorSpace());
+         }
+       }
+     }
+@@ -164,10 +164,11 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
+     // eden (HDR): scRGB (linear, BT.709 primaries, 1.0 = 80 nits).
+     if (eden_hdr::Enabled()) {
+       UINT eden_support = 0;
+-      paint_context_.swap_chain->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &eden_support);
+-      HRESULT eden_result = paint_context_.swap_chain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+-      REXUI_INFO("eden hdr: scRGB swap chain {}x{}, color space support {:#x}, SetColorSpace1 {:#x}",
+-                 new_swap_chain_width, new_swap_chain_height, eden_support, static_cast<u32>(eden_result));
++      paint_context_.swap_chain->CheckColorSpaceSupport(GetEdenHdrColorSpace(), &eden_support);
++      HRESULT eden_result = paint_context_.swap_chain->SetColorSpace1(GetEdenHdrColorSpace());
++      REXUI_INFO("eden hdr: {} swap chain {}x{}, color space support {:#x}, SetColorSpace1 {:#x}",
++                 eden_hdr::Get().pq ? "HDR10 (PQ)" : "scRGB", new_swap_chain_width,
++                 new_swap_chain_height, eden_support, static_cast<u32>(eden_result));
+     }
+     // Any failure from here on must call DestroySwapChain before returning.
+     paint_context_.swap_chain_width = new_swap_chain_width;
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.h b/src/gpu/xenos/host/d3d12/d3d12_presenter.h
+index 49c8fb5..53cac02 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.h
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.h
+@@ -63,7 +63,16 @@ class D3D12Presenter final : public Presenter {
+ 
+   /** Format used internally by Windows composition. */
+   static DXGI_FORMAT GetSwapChainFormat() {
+-    return eden_hdr::Enabled() ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
++    if (!eden_hdr::Enabled()) {
++      return DXGI_FORMAT_B8G8R8A8_UNORM;
++    }
++    return eden_hdr::Get().pq ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
++  }
++
++  /** eden (HDR): scRGB, or HDR10 (PQ, BT.2020) with EDEN_HDR_PQ=1. */
++  static DXGI_COLOR_SPACE_TYPE GetEdenHdrColorSpace() {
++    return eden_hdr::Get().pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
++                              : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+   }
+ 
+   /** Refresh context whose callback must use the main direct queue of the provider. */
+diff --git a/src/gpu/xenos/shaders/bytecode/d3d12_5_1/eden_hdr_compose_cs.h b/src/gpu/xenos/shaders/bytecode/d3d12_5_1/eden_hdr_compose_cs.h
+index 6d3cfb7..bb075aa 100644
+--- a/src/gpu/xenos/shaders/bytecode/d3d12_5_1/eden_hdr_compose_cs.h
++++ b/src/gpu/xenos/shaders/bytecode/d3d12_5_1/eden_hdr_compose_cs.h
+@@ -55,7 +55,7 @@ dcl_uav_typed_texture2d (float,float,float,float) U0[0:0], space=0
+ dcl_uav_raw U1[1:1], space=0
+ dcl_input vThreadIDInGroupFlattened
+ dcl_input vThreadID.xy
+-dcl_temps 6
++dcl_temps 7
+ dcl_tgsm_structured g0, 4, 8
+ dcl_thread_group 16, 8, 1
+ ult r0.x, vThreadIDInGroupFlattened.x, l(8)
+@@ -73,19 +73,19 @@ if_nz r0.y
+   log r0.yzw, r0.yyzw
+   mul r0.yzw, r0.yyzw, CB0[0][1].zzzz
+   exp r0.yzw, r0.yyzw
+-  and r2.x, CB0[0][1].w, l(1)
++  and r2.xy, CB0[0][1].wwww, l(1, 16, 0, 0)
+   if_nz r2.x
+-    iadd r2.xy, CB0[0][0].zwzz, l(-1, -1, 0, 0)
+-    umin r2.xy, r2.xyxx, vThreadID.xyxx
+-    mov r2.zw, l(0,0,0,0)
+-    ld r2.xyz, r2.xyzw, T1[1].xyzw
+-    max r2.xyz, r2.xzyx, l(0.000000, 0.000000, 0.000000, 0.000000)
+-    and r2.w, CB0[0][1].w, l(2)
+-    if_nz r2.w
+-      mov r2.xy, r2.yxyy
++    iadd r2.xz, CB0[0][0].zzwz, l(-1, 0, -1, 0)
++    umin r3.xy, r2.xzxx, vThreadID.xyxx
++    mov r3.zw, l(0,0,0,0)
++    ld r2.xzw, r3.xyzw, T1[1].xwyz
++    max r2.xzw, r2.xxwz, l(0.000000, 0.000000, 0.000000, 0.000000)
++    and r3.x, CB0[0][1].w, l(2)
++    if_nz r3.x
++      mov r2.xz, r2.zzxz
+     endif 
+     ld r1.xyz, r1.xyzw, T0[0].xyzw
+-    min r3.xyz, r2.yzxy, l(1.000000, 1.000000, 1.000000, 0.000000)
++    min r3.xyz, r2.zwxz, l(1.000000, 1.000000, 1.000000, 0.000000)
+     add r4.xyz, -r1.xyzx, r3.zyxz
+     max r1.w, |r4.z|, |r4.y|
+     max r1.w, r1.w, |r4.x|
+@@ -98,51 +98,70 @@ if_nz r0.y
+     mul_sat r1.y, r1.y, r1.z
+     mad r1.z, r1.y, l(-2.000000), l(3.000000)
+     mul r1.y, r1.y, r1.y
+-    mul r2.w, r1.y, r1.z
+-    log r3.xyz, r2.xzyx
+-    mul r3.xyz, r3.xyzx, CB0[0][1].zzzz
+-    exp r3.xyz, r3.xyzx
+-    add r3.w, CB0[0][1].y, l(-1.000000)
+-    max r3.w, r3.w, l(0.000100)
+-    ge r4.xyz, l(1.000000, 1.000000, 1.000000, 0.000000), r3.xyzx
+-    add r5.xyz, r3.xyzx, l(-1.000000, -1.000000, -1.000000, 0.000000)
+-    div r5.xyz, -r5.xyzx, r3.wwww
++    mul r3.x, r1.y, r1.z
++    log r3.yzw, r2.xxwz
++    mul r3.yzw, r3.yyzw, CB0[0][1].zzzz
++    exp r3.yzw, r3.yyzw
++    add r4.x, CB0[0][1].y, l(-1.000000)
++    max r4.x, r4.x, l(0.000100)
++    ge r4.yzw, l(0.000000, 1.000000, 1.000000, 1.000000), r3.yyzw
++    add r5.xyz, r3.yzwy, l(-1.000000, -1.000000, -1.000000, 0.000000)
++    div r5.xyz, -r5.xyzx, r4.xxxx
+     mul r5.xyz, r5.xyzx, l(1.442695, 1.442695, 1.442695, 0.000000)
+     exp r5.xyz, r5.xyzx
+     add r5.xyz, -r5.xyzx, l(1.000000, 1.000000, 1.000000, 0.000000)
+-    mad r5.xyz, r3.wwww, r5.xyzx, l(1.000000, 1.000000, 1.000000, 0.000000)
+-    movc r4.xyz, r4.xyzx, r3.xyzx, r5.xyzx
+-    min r3.xyz, r3.xyzx, l(1.000000, 1.000000, 1.000000, 0.000000)
+-    add r3.xyz, -r3.xyzx, r4.xyzx
+-    max r3.xyz, r3.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)
++    mad r5.xyz, r4.xxxx, r5.xyzx, l(1.000000, 1.000000, 1.000000, 0.000000)
++    movc r4.xyz, r4.yzwy, r3.yzwy, r5.xyzx
++    min r3.yzw, r3.yyzw, l(0.000000, 1.000000, 1.000000, 1.000000)
++    add r3.yzw, -r3.yyzw, r4.xxyz
++    max r3.yzw, r3.yyzw, l(0.000000, 0.000000, 0.000000, 0.000000)
+     mad r1.y, -r1.z, r1.y, l(1.000000)
+-    mad r3.xyz, r3.xyzx, r1.yyyy, r0.yzwy
+-    lt r2.xyz, l(1.000000, 1.000000, 1.000000, 0.000000), r2.xzyx
+-    or r1.y, r2.y, r2.x
+-    or r1.y, r2.z, r1.y
+-    and r2.x, r1.y, l(1)
+-    lt r1.z, l(0.500000), r2.w
++    mad r3.yzw, r3.yyzw, r1.yyyy, r0.yyzw
++    lt r2.xzw, l(1.000000, 0.000000, 1.000000, 1.000000), r2.xxwz
++    or r1.y, r2.z, r2.x
++    or r1.y, r2.w, r1.y
++    and r4.x, r1.y, l(1)
++    lt r1.z, l(0.500000), r3.x
+     and r1.y, r1.z, r1.y
+-    and r2.y, r1.y, l(1)
++    and r4.y, r1.y, l(1)
+     ge r1.xy, CB0[0][2].xxxx, r1.xwxx
+-    and r4.xy, r1.yxyy, l(1, 1, 0, 0)
++    and r5.xy, r1.yxyy, l(1, 1, 0, 0)
+   else 
+-    mov r3.xyz, r0.yzwy
+-    mov r2.xy, l(0,0,0,0)
++    mov r3.yzw, r0.yyzw
+     mov r4.xy, l(0,0,0,0)
++    mov r5.xy, l(0,0,0,0)
+   endif 
+-  mul r1.xyz, r3.xyzx, CB0[0][1].xxxx
+-  mov r1.w, l(1.000000)
+-  store_uav_typed U0[0].xyzw, vThreadID.xyyy, r1.xyzw
++  mul r1.xyz, r3.yzwy, CB0[0][1].xxxx
++  if_nz r2.y
++    max r2.xyz, r1.xyzx, l(0.000000, 0.000000, 0.000000, 0.000000)
++    dp3 r6.x, l(0.627404, 0.329282, 0.043314, 0.000000), r2.xyzx
++    dp3 r6.y, l(0.069097, 0.919540, 0.011361, 0.000000), r2.xyzx
++    dp3 r6.z, l(0.016392, 0.088013, 0.895595, 0.000000), r2.xyzx
++    mul r2.xyz, r6.xyzx, l(0.008000, 0.008000, 0.008000, 0.000000)
++    min r2.xyz, r2.xyzx, l(1.000000, 1.000000, 1.000000, 0.000000)
++    log r2.xyz, r2.xyzx
++    mul r2.xyz, r2.xyzx, l(0.159302, 0.159302, 0.159302, 0.000000)
++    exp r2.xyz, r2.xyzx
++    mad r6.xyz, r2.xyzx, l(18.851562, 18.851562, 18.851562, 0.000000), l(0.835938, 0.835938, 0.835938, 0.000000)
++    mad r2.xyz, r2.xyzx, l(18.687500, 18.687500, 18.687500, 0.000000), l(1.000000, 1.000000, 1.000000, 0.000000)
++    div r2.xyz, r6.xyzx, r2.xyzx
++    log r2.xyz, r2.xyzx
++    mul r2.xyz, r2.xyzx, l(78.843750, 78.843750, 78.843750, 0.000000)
++    exp r2.xyz, r2.xyzx
++  else 
++    mov r2.xyz, r1.xyzx
++  endif 
++  mov r2.w, l(1.000000)
++  store_uav_typed U0[0].xyzw, vThreadID.xyyy, r2.xyzw
+   atomic_iadd g0, l(0, 0, 0, 0), l(1)
+-  if_nz r2.x
++  if_nz r4.x
+     atomic_iadd g0, l(1, 0, 0, 0), l(1)
+   endif 
+-  if_nz r2.y
++  if_nz r4.y
+     atomic_iadd g0, l(2, 0, 0, 0), l(1)
+   endif 
+-  max r1.w, r3.z, r3.y
+-  max r1.w, r1.w, r3.x
++  max r1.w, r3.w, r3.z
++  max r1.w, r1.w, r3.y
+   lt r1.w, l(1.001000), r1.w
+   if_nz r1.w
+     atomic_iadd g0, l(3, 0, 0, 0), l(1)
+@@ -156,10 +175,10 @@ if_nz r0.y
+   mul r0.y, r0.y, CB0[0][1].x
+   mul r0.y, r0.y, l(80.000000)
+   atomic_umax g0, l(5, 0, 0, 0), r0.y
+-  if_nz r4.x
++  if_nz r5.x
+     atomic_iadd g0, l(6, 0, 0, 0), l(1)
+   endif 
+-  if_nz r4.y
++  if_nz r5.y
+     atomic_iadd g0, l(7, 0, 0, 0), l(1)
+   endif 
+ endif 
+@@ -179,20 +198,20 @@ if_nz r0.x
+   endif 
+ endif 
+ ret 
+-// Approximately 121 instruction slots used
++// Approximately 140 instruction slots used
+ #endif
+ 
+ const BYTE kEdenHdrComposeCS[] =
+ {
+-     68,  88,  66,  67,   8,  41, 
+-    187,  96, 192,  13,  19, 201, 
+-     74, 189,  73,  14, 210, 137, 
+-    107, 224,   1,   0,   0,   0, 
+-    184,  18,   0,   0,   5,   0, 
++     68,  88,  66,  67, 172, 105, 
++    108,  66, 106, 111, 215, 164, 
++     24, 123, 252,  12, 197,  12, 
++     72, 153,   1,   0,   0,   0, 
++     16,  21,   0,   0,   5,   0, 
+       0,   0,  52,   0,   0,   0, 
+      92,   4,   0,   0, 108,   4, 
+       0,   0, 124,   4,   0,   0, 
+-     28,  18,   0,   0,  82,  68, 
++    116,  20,   0,   0,  82,  68, 
+      69,  70,  32,   4,   0,   0, 
+       1,   0,   0,   0, 124,   1, 
+       0,   0,   6,   0,   0,   0, 
+@@ -376,8 +395,8 @@ const BYTE kEdenHdrComposeCS[] =
+      71,  78,   8,   0,   0,   0, 
+       0,   0,   0,   0,   8,   0, 
+       0,   0,  83,  72,  69,  88, 
+-    152,  13,   0,   0,  81,   0, 
+-      5,   0, 102,   3,   0,   0, 
++    240,  15,   0,   0,  81,   0, 
++      5,   0, 252,   3,   0,   0, 
+     106,   8,   0,   1,  89,   0, 
+       0,   7,  70, 142,  48,   0, 
+       0,   0,   0,   0,   0,   0, 
+@@ -409,7 +428,7 @@ const BYTE kEdenHdrComposeCS[] =
+      95,   0,   0,   2,   0,  64, 
+       2,   0,  95,   0,   0,   2, 
+      50,   0,   2,   0, 104,   0, 
+-      0,   2,   6,   0,   0,   0, 
++      0,   2,   7,   0,   0,   0, 
+     160,   0,   0,   5,   0, 240, 
+      17,   0,   0,   0,   0,   0, 
+       4,   0,   0,   0,   8,   0, 
+@@ -470,54 +489,56 @@ const BYTE kEdenHdrComposeCS[] =
+       0,   5, 226,   0,  16,   0, 
+       0,   0,   0,   0,  86,  14, 
+      16,   0,   0,   0,   0,   0, 
+-      1,   0,   0,   9,  18,   0, 
++      1,   0,   0,  12,  50,   0, 
+      16,   0,   2,   0,   0,   0, 
+-     58, 128,  48,   0,   0,   0, 
++    246, 143,  48,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+-      1,   0,   0,   0,   1,  64, 
++      1,   0,   0,   0,   2,  64, 
+       0,   0,   1,   0,   0,   0, 
++     16,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
+      31,   0,   4,   3,  10,   0, 
+      16,   0,   2,   0,   0,   0, 
+-     30,   0,   0,  12,  50,   0, 
++     30,   0,   0,  12,  82,   0, 
+      16,   0,   2,   0,   0,   0, 
+-    230, 138,  48,   0,   0,   0, 
++    166, 139,  48,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   2,  64, 
+       0,   0, 255, 255, 255, 255, 
+-    255, 255, 255, 255,   0,   0, 
+-      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
+      84,   0,   0,   6,  50,   0, 
+-     16,   0,   2,   0,   0,   0, 
+-     70,   0,  16,   0,   2,   0, 
++     16,   0,   3,   0,   0,   0, 
++    134,   0,  16,   0,   2,   0, 
+       0,   0,  70,   0,   2,   0, 
+      54,   0,   0,   8, 194,   0, 
+-     16,   0,   2,   0,   0,   0, 
++     16,   0,   3,   0,   0,   0, 
+       2,  64,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,  45,   0,   0,   8, 
+-    114,   0,  16,   0,   2,   0, 
++    210,   0,  16,   0,   2,   0, 
+       0,   0,  70,  14,  16,   0, 
+-      2,   0,   0,   0,  70, 126, 
++      3,   0,   0,   0, 198, 121, 
+      32,   0,   1,   0,   0,   0, 
+       1,   0,   0,   0,  52,   0, 
+-      0,  10, 114,   0,  16,   0, 
+-      2,   0,   0,   0, 134,   1, 
++      0,  10, 210,   0,  16,   0, 
++      2,   0,   0,   0,   6,  11, 
+      16,   0,   2,   0,   0,   0, 
+       2,  64,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   1,   0,   0,   9, 
+-    130,   0,  16,   0,   2,   0, 
++     18,   0,  16,   0,   3,   0, 
+       0,   0,  58, 128,  48,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   1,   0,   0,   0, 
+       1,  64,   0,   0,   2,   0, 
+       0,   0,  31,   0,   4,   3, 
+-     58,   0,  16,   0,   2,   0, 
++     10,   0,  16,   0,   3,   0, 
+       0,   0,  54,   0,   0,   5, 
+-     50,   0,  16,   0,   2,   0, 
+-      0,   0,  22,   5,  16,   0, 
++     82,   0,  16,   0,   2,   0, 
++      0,   0, 166,   8,  16,   0, 
+       2,   0,   0,   0,  21,   0, 
+       0,   1,  45,   0,   0,   8, 
+     114,   0,  16,   0,   1,   0, 
+@@ -526,7 +547,7 @@ const BYTE kEdenHdrComposeCS[] =
+      32,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,  51,   0, 
+       0,  10, 114,   0,  16,   0, 
+-      3,   0,   0,   0, 150,   4, 
++      3,   0,   0,   0, 230,   8, 
+      16,   0,   2,   0,   0,   0, 
+       2,  64,   0,   0,   0,   0, 
+     128,  63,   0,   0, 128,  63, 
+@@ -602,43 +623,43 @@ const BYTE kEdenHdrComposeCS[] =
+      16,   0,   1,   0,   0,   0, 
+      26,   0,  16,   0,   1,   0, 
+       0,   0,  56,   0,   0,   7, 
+-    130,   0,  16,   0,   2,   0, 
++     18,   0,  16,   0,   3,   0, 
+       0,   0,  26,   0,  16,   0, 
+       1,   0,   0,   0,  42,   0, 
+      16,   0,   1,   0,   0,   0, 
+-     47,   0,   0,   5, 114,   0, 
++     47,   0,   0,   5, 226,   0, 
+      16,   0,   3,   0,   0,   0, 
+-    134,   1,  16,   0,   2,   0, 
++      6,  11,  16,   0,   2,   0, 
+       0,   0,  56,   0,   0,   9, 
+-    114,   0,  16,   0,   3,   0, 
+-      0,   0,  70,   2,  16,   0, 
++    226,   0,  16,   0,   3,   0, 
++      0,   0,  86,  14,  16,   0, 
+       3,   0,   0,   0, 166, 138, 
+      48,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   1,   0, 
+       0,   0,  25,   0,   0,   5, 
+-    114,   0,  16,   0,   3,   0, 
+-      0,   0,  70,   2,  16,   0, 
++    226,   0,  16,   0,   3,   0, 
++      0,   0,  86,  14,  16,   0, 
+       3,   0,   0,   0,   0,   0, 
+-      0,   9, 130,   0,  16,   0, 
+-      3,   0,   0,   0,  26, 128, 
++      0,   9,  18,   0,  16,   0, 
++      4,   0,   0,   0,  26, 128, 
+      48,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   1,   0, 
+       0,   0,   1,  64,   0,   0, 
+       0,   0, 128, 191,  52,   0, 
+-      0,   7, 130,   0,  16,   0, 
+-      3,   0,   0,   0,  58,   0, 
+-     16,   0,   3,   0,   0,   0, 
++      0,   7,  18,   0,  16,   0, 
++      4,   0,   0,   0,  10,   0, 
++     16,   0,   4,   0,   0,   0, 
+       1,  64,   0,   0,  23, 183, 
+     209,  56,  29,   0,   0,  10, 
+-    114,   0,  16,   0,   4,   0, 
++    226,   0,  16,   0,   4,   0, 
+       0,   0,   2,  64,   0,   0, 
+-      0,   0, 128,  63,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
+     128,  63,   0,   0, 128,  63, 
+-      0,   0,   0,   0,  70,   2, 
++      0,   0, 128,  63,  86,  14, 
+      16,   0,   3,   0,   0,   0, 
+       0,   0,   0,  10, 114,   0, 
+      16,   0,   5,   0,   0,   0, 
+-     70,   2,  16,   0,   3,   0, 
++    150,   7,  16,   0,   3,   0, 
+       0,   0,   2,  64,   0,   0, 
+       0,   0, 128, 191,   0,   0, 
+     128, 191,   0,   0, 128, 191, 
+@@ -646,8 +667,8 @@ const BYTE kEdenHdrComposeCS[] =
+       0,   8, 114,   0,  16,   0, 
+       5,   0,   0,   0,  70,   2, 
+      16, 128,  65,   0,   0,   0, 
+-      5,   0,   0,   0, 246,  15, 
+-     16,   0,   3,   0,   0,   0, 
++      5,   0,   0,   0,   6,   0, 
++     16,   0,   4,   0,   0,   0, 
+      56,   0,   0,  10, 114,   0, 
+      16,   0,   5,   0,   0,   0, 
+      70,   2,  16,   0,   5,   0, 
+@@ -667,33 +688,33 @@ const BYTE kEdenHdrComposeCS[] =
+       0,   0, 128,  63,   0,   0, 
+       0,   0,  50,   0,   0,  12, 
+     114,   0,  16,   0,   5,   0, 
+-      0,   0, 246,  15,  16,   0, 
+-      3,   0,   0,   0,  70,   2, 
++      0,   0,   6,   0,  16,   0, 
++      4,   0,   0,   0,  70,   2, 
+      16,   0,   5,   0,   0,   0, 
+       2,  64,   0,   0,   0,   0, 
+     128,  63,   0,   0, 128,  63, 
+       0,   0, 128,  63,   0,   0, 
+       0,   0,  55,   0,   0,   9, 
+     114,   0,  16,   0,   4,   0, 
+-      0,   0,  70,   2,  16,   0, 
+-      4,   0,   0,   0,  70,   2, 
++      0,   0, 150,   7,  16,   0, 
++      4,   0,   0,   0, 150,   7, 
+      16,   0,   3,   0,   0,   0, 
+      70,   2,  16,   0,   5,   0, 
+       0,   0,  51,   0,   0,  10, 
+-    114,   0,  16,   0,   3,   0, 
+-      0,   0,  70,   2,  16,   0, 
++    226,   0,  16,   0,   3,   0, 
++      0,   0,  86,  14,  16,   0, 
+       3,   0,   0,   0,   2,  64, 
+-      0,   0,   0,   0, 128,  63, 
++      0,   0,   0,   0,   0,   0, 
+       0,   0, 128,  63,   0,   0, 
+-    128,  63,   0,   0,   0,   0, 
+-      0,   0,   0,   8, 114,   0, 
++    128,  63,   0,   0, 128,  63, 
++      0,   0,   0,   8, 226,   0, 
+      16,   0,   3,   0,   0,   0, 
+-     70,   2,  16, 128,  65,   0, 
++     86,  14,  16, 128,  65,   0, 
+       0,   0,   3,   0,   0,   0, 
+-     70,   2,  16,   0,   4,   0, 
++      6,   9,  16,   0,   4,   0, 
+       0,   0,  52,   0,   0,  10, 
+-    114,   0,  16,   0,   3,   0, 
+-      0,   0,  70,   2,  16,   0, 
++    226,   0,  16,   0,   3,   0, 
++      0,   0,  86,  14,  16,   0, 
+       3,   0,   0,   0,   2,  64, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+@@ -705,44 +726,44 @@ const BYTE kEdenHdrComposeCS[] =
+      26,   0,  16,   0,   1,   0, 
+       0,   0,   1,  64,   0,   0, 
+       0,   0, 128,  63,  50,   0, 
+-      0,   9, 114,   0,  16,   0, 
+-      3,   0,   0,   0,  70,   2, 
++      0,   9, 226,   0,  16,   0, 
++      3,   0,   0,   0,  86,  14, 
+      16,   0,   3,   0,   0,   0, 
+      86,   5,  16,   0,   1,   0, 
+-      0,   0, 150,   7,  16,   0, 
++      0,   0,  86,  14,  16,   0, 
+       0,   0,   0,   0,  49,   0, 
+-      0,  10, 114,   0,  16,   0, 
++      0,  10, 210,   0,  16,   0, 
+       2,   0,   0,   0,   2,  64, 
+       0,   0,   0,   0, 128,  63, 
+-      0,   0, 128,  63,   0,   0, 
+-    128,  63,   0,   0,   0,   0, 
+-    134,   1,  16,   0,   2,   0, 
++      0,   0,   0,   0,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++      6,  11,  16,   0,   2,   0, 
+       0,   0,  60,   0,   0,   7, 
+      34,   0,  16,   0,   1,   0, 
+-      0,   0,  26,   0,  16,   0, 
++      0,   0,  42,   0,  16,   0, 
+       2,   0,   0,   0,  10,   0, 
+      16,   0,   2,   0,   0,   0, 
+      60,   0,   0,   7,  34,   0, 
+      16,   0,   1,   0,   0,   0, 
+-     42,   0,  16,   0,   2,   0, 
++     58,   0,  16,   0,   2,   0, 
+       0,   0,  26,   0,  16,   0, 
+       1,   0,   0,   0,   1,   0, 
+       0,   7,  18,   0,  16,   0, 
+-      2,   0,   0,   0,  26,   0, 
++      4,   0,   0,   0,  26,   0, 
+      16,   0,   1,   0,   0,   0, 
+       1,  64,   0,   0,   1,   0, 
+       0,   0,  49,   0,   0,   7, 
+      66,   0,  16,   0,   1,   0, 
+       0,   0,   1,  64,   0,   0, 
+-      0,   0,   0,  63,  58,   0, 
+-     16,   0,   2,   0,   0,   0, 
++      0,   0,   0,  63,  10,   0, 
++     16,   0,   3,   0,   0,   0, 
+       1,   0,   0,   7,  34,   0, 
+      16,   0,   1,   0,   0,   0, 
+      42,   0,  16,   0,   1,   0, 
+       0,   0,  26,   0,  16,   0, 
+       1,   0,   0,   0,   1,   0, 
+       0,   7,  34,   0,  16,   0, 
+-      2,   0,   0,   0,  26,   0, 
++      4,   0,   0,   0,  26,   0, 
+      16,   0,   1,   0,   0,   0, 
+       1,  64,   0,   0,   1,   0, 
+       0,   0,  29,   0,   0,   9, 
+@@ -752,41 +773,139 @@ const BYTE kEdenHdrComposeCS[] =
+       0,   0,   2,   0,   0,   0, 
+     198,   0,  16,   0,   1,   0, 
+       0,   0,   1,   0,   0,  10, 
+-     50,   0,  16,   0,   4,   0, 
++     50,   0,  16,   0,   5,   0, 
+       0,   0,  22,   5,  16,   0, 
+       1,   0,   0,   0,   2,  64, 
+       0,   0,   1,   0,   0,   0, 
+       1,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+      18,   0,   0,   1,  54,   0, 
+-      0,   5, 114,   0,  16,   0, 
+-      3,   0,   0,   0, 150,   7, 
++      0,   5, 226,   0,  16,   0, 
++      3,   0,   0,   0,  86,  14, 
+      16,   0,   0,   0,   0,   0, 
+      54,   0,   0,   8,  50,   0, 
+-     16,   0,   2,   0,   0,   0, 
++     16,   0,   4,   0,   0,   0, 
+       2,  64,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,  54,   0,   0,   8, 
+-     50,   0,  16,   0,   4,   0, 
++     50,   0,  16,   0,   5,   0, 
+       0,   0,   2,  64,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,  21,   0, 
+       0,   1,  56,   0,   0,   9, 
+     114,   0,  16,   0,   1,   0, 
+-      0,   0,  70,   2,  16,   0, 
++      0,   0, 150,   7,  16,   0, 
+       3,   0,   0,   0,   6, 128, 
+      48,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   1,   0, 
+-      0,   0,  54,   0,   0,   5, 
+-    130,   0,  16,   0,   1,   0, 
++      0,   0,  31,   0,   4,   3, 
++     26,   0,  16,   0,   2,   0, 
++      0,   0,  52,   0,   0,  10, 
++    114,   0,  16,   0,   2,   0, 
++      0,   0,  70,   2,  16,   0, 
++      1,   0,   0,   0,   2,  64, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     16,   0,   0,  10,  18,   0, 
++     16,   0,   6,   0,   0,   0, 
++      2,  64,   0,   0, 140, 157, 
++     32,  63, 166, 151, 168,  62, 
++    154, 105,  49,  61,   0,   0, 
++      0,   0,  70,   2,  16,   0, 
++      2,   0,   0,   0,  16,   0, 
++      0,  10,  34,   0,  16,   0, 
++      6,   0,   0,   0,   2,  64, 
++      0,   0, 186, 130, 141,  61, 
++    249, 102, 107,  63,  84,  36, 
++     58,  60,   0,   0,   0,   0, 
++     70,   2,  16,   0,   2,   0, 
++      0,   0,  16,   0,   0,  10, 
++     66,   0,  16,   0,   6,   0, 
++      0,   0,   2,  64,   0,   0, 
++    173,  71, 134,  60,  68,  64, 
++    180,  61, 183,  69, 101,  63, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   2,   0,   0,   0, 
++     56,   0,   0,  10, 114,   0, 
++     16,   0,   2,   0,   0,   0, 
++     70,   2,  16,   0,   6,   0, 
++      0,   0,   2,  64,   0,   0, 
++    111,  18,   3,  60, 111,  18, 
++      3,  60, 111,  18,   3,  60, 
++      0,   0,   0,   0,  51,   0, 
++      0,  10, 114,   0,  16,   0, 
++      2,   0,   0,   0,  70,   2, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++      0,   0, 128,  63,   0,   0, 
++      0,   0,  47,   0,   0,   5, 
++    114,   0,  16,   0,   2,   0, 
++      0,   0,  70,   2,  16,   0, 
++      2,   0,   0,   0,  56,   0, 
++      0,  10, 114,   0,  16,   0, 
++      2,   0,   0,   0,  70,   2, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0,   0,  32, 
++     35,  62,   0,  32,  35,  62, 
++      0,  32,  35,  62,   0,   0, 
++      0,   0,  25,   0,   0,   5, 
++    114,   0,  16,   0,   2,   0, 
++      0,   0,  70,   2,  16,   0, 
++      2,   0,   0,   0,  50,   0, 
++      0,  15, 114,   0,  16,   0, 
++      6,   0,   0,   0,  70,   2, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0,   0, 208, 
++    150,  65,   0, 208, 150,  65, 
++      0, 208, 150,  65,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,  86,  63,   0,   0, 
++     86,  63,   0,   0,  86,  63, 
++      0,   0,   0,   0,  50,   0, 
++      0,  15, 114,   0,  16,   0, 
++      2,   0,   0,   0,  70,   2, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0,   0, 128, 
++    149,  65,   0, 128, 149,  65, 
++      0, 128, 149,  65,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0, 128,  63,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++      0,   0,   0,   0,  14,   0, 
++      0,   7, 114,   0,  16,   0, 
++      2,   0,   0,   0,  70,   2, 
++     16,   0,   6,   0,   0,   0, 
++     70,   2,  16,   0,   2,   0, 
++      0,   0,  47,   0,   0,   5, 
++    114,   0,  16,   0,   2,   0, 
++      0,   0,  70,   2,  16,   0, 
++      2,   0,   0,   0,  56,   0, 
++      0,  10, 114,   0,  16,   0, 
++      2,   0,   0,   0,  70,   2, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0,   0, 176, 
++    157,  66,   0, 176, 157,  66, 
++      0, 176, 157,  66,   0,   0, 
++      0,   0,  25,   0,   0,   5, 
++    114,   0,  16,   0,   2,   0, 
++      0,   0,  70,   2,  16,   0, 
++      2,   0,   0,   0,  18,   0, 
++      0,   1,  54,   0,   0,   5, 
++    114,   0,  16,   0,   2,   0, 
++      0,   0,  70,   2,  16,   0, 
++      1,   0,   0,   0,  21,   0, 
++      0,   1,  54,   0,   0,   5, 
++    130,   0,  16,   0,   2,   0, 
+       0,   0,   1,  64,   0,   0, 
+       0,   0, 128,  63, 164,   0, 
+       0,   7, 242, 224,  33,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,  70,   5,   2,   0, 
+-     70,  14,  16,   0,   1,   0, 
++     70,  14,  16,   0,   2,   0, 
+       0,   0, 173,   0,   0,  10, 
+       0, 240,  17,   0,   0,   0, 
+       0,   0,   2,  64,   0,   0, 
+@@ -795,7 +914,7 @@ const BYTE kEdenHdrComposeCS[] =
+       0,   0,   0,   0,   1,  64, 
+       0,   0,   1,   0,   0,   0, 
+      31,   0,   4,   3,  10,   0, 
+-     16,   0,   2,   0,   0,   0, 
++     16,   0,   4,   0,   0,   0, 
+     173,   0,   0,  10,   0, 240, 
+      17,   0,   0,   0,   0,   0, 
+       2,  64,   0,   0,   1,   0, 
+@@ -804,7 +923,7 @@ const BYTE kEdenHdrComposeCS[] =
+       0,   0,   1,  64,   0,   0, 
+       1,   0,   0,   0,  21,   0, 
+       0,   1,  31,   0,   4,   3, 
+-     26,   0,  16,   0,   2,   0, 
++     26,   0,  16,   0,   4,   0, 
+       0,   0, 173,   0,   0,  10, 
+       0, 240,  17,   0,   0,   0, 
+       0,   0,   2,  64,   0,   0, 
+@@ -814,13 +933,13 @@ const BYTE kEdenHdrComposeCS[] =
+       0,   0,   1,   0,   0,   0, 
+      21,   0,   0,   1,  52,   0, 
+       0,   7, 130,   0,  16,   0, 
+-      1,   0,   0,   0,  42,   0, 
++      1,   0,   0,   0,  58,   0, 
+      16,   0,   3,   0,   0,   0, 
+-     26,   0,  16,   0,   3,   0, 
++     42,   0,  16,   0,   3,   0, 
+       0,   0,  52,   0,   0,   7, 
+     130,   0,  16,   0,   1,   0, 
+       0,   0,  58,   0,  16,   0, 
+-      1,   0,   0,   0,  10,   0, 
++      1,   0,   0,   0,  26,   0, 
+      16,   0,   3,   0,   0,   0, 
+      49,   0,   0,   7, 130,   0, 
+      16,   0,   1,   0,   0,   0, 
+@@ -884,7 +1003,7 @@ const BYTE kEdenHdrComposeCS[] =
+       0,   0,   0,   0,   0,   0, 
+      26,   0,  16,   0,   0,   0, 
+       0,   0,  31,   0,   4,   3, 
+-     10,   0,  16,   0,   4,   0, 
++     10,   0,  16,   0,   5,   0, 
+       0,   0, 173,   0,   0,  10, 
+       0, 240,  17,   0,   0,   0, 
+       0,   0,   2,  64,   0,   0, 
+@@ -894,7 +1013,7 @@ const BYTE kEdenHdrComposeCS[] =
+       0,   0,   1,   0,   0,   0, 
+      21,   0,   0,   1,  31,   0, 
+       4,   3,  26,   0,  16,   0, 
+-      4,   0,   0,   0, 173,   0, 
++      5,   0,   0,   0, 173,   0, 
+       0,  10,   0, 240,  17,   0, 
+       0,   0,   0,   0,   2,  64, 
+       0,   0,   7,   0,   0,   0, 
+@@ -958,19 +1077,19 @@ const BYTE kEdenHdrComposeCS[] =
+       0,   1,  21,   0,   0,   1, 
+      62,   0,   0,   1,  83,  84, 
+      65,  84, 148,   0,   0,   0, 
+-    121,   0,   0,   0,   6,   0, 
++    140,   0,   0,   0,   7,   0, 
+       0,   0,   0,   0,   0,   0, 
+-      2,   0,   0,   0,  49,   0, 
++      2,   0,   0,   0,  64,   0, 
+       0,   0,   5,   0,   0,   0, 
+-     14,   0,   0,   0,   3,   0, 
+-      0,   0,  11,   0,   0,   0, 
++     14,   0,   0,   0,   4,   0, 
++      0,   0,  12,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       3,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+-      0,   0,   0,   0,   9,   0, 
++      0,   0,   0,   0,  10,   0, 
+       0,   0,   1,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+       0,   0,   0,   0,   0,   0, 
+diff --git a/src/gpu/xenos/shaders/eden_hdr_compose.cs.hlsl b/src/gpu/xenos/shaders/eden_hdr_compose.cs.hlsl
+index b018c1b..836de3e 100644
+--- a/src/gpu/xenos/shaders/eden_hdr_compose.cs.hlsl
++++ b/src/gpu/xenos/shaders/eden_hdr_compose.cs.hlsl
+@@ -1,7 +1,7 @@
+ // eden (HDR): composes the HDR output, see gpu/xenos/eden_hdr.h.
+ // t2: the SDR image after the gamma ramp (the FXAA source texture, R16G16B16A16_UNORM).
+ // t0: the final 8-bit frontbuffer (before the gamma ramp). t1: the FP16 shadow of fs_Merge3Weight.
+-// u0: guest output, R16G16B16A16_FLOAT, written as scRGB (linear, 1.0 = 80 nits).
++// u0: guest output, R16G16B16A16_FLOAT, written as scRGB (linear, 1.0 = 80 nits), or HDR10 (PQ, BT.2020) with flag 16.
+ // Below 1.0 the output is exactly the SDR image at paper white; above, the extra energy of the shadow is added with a
+ // soft roll-off to the peak, only where the 8-bit image still equals saturate(shadow) (nothing drawn on top).
+ // Compile: fxc /T cs_5_1 /E main /O3 /Vn kEdenHdrComposeCS /Fh bytecode/d3d12_5_1/eden_hdr_compose_cs.h
+@@ -57,7 +57,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+       match_swapped = (ds <= eden_blend_lo) ? 1 : 0;
+     }
+     float3 o = lin * eden_paper_scale;
+-    eden_output[id.xy] = float4(o, 1.0);
++    if (eden_flags & 16) {
++      // HDR10: scRGB (1.0 = 80 nits, BT.709) to BT.2020 primaries, PQ (ST 2084) over 10000 nits.
++      float3 c = mul(float3x3(0.6274040, 0.3292820, 0.0433136,
++                              0.0690970, 0.9195400, 0.0113612,
++                              0.0163916, 0.0880132, 0.8955950), max(o, 0.0)) * (80.0 / 10000.0);
++      float3 p = pow(saturate(c), 0.1593017578125);
++      eden_output[id.xy] = float4(pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375), 1.0);
++    } else {
++      eden_output[id.xy] = float4(o, 1.0);
++    }
+     uint prev;
+     InterlockedAdd(eden_gs[0], 1, prev);
+     if (over != 0) InterlockedAdd(eden_gs[1], 1, prev);

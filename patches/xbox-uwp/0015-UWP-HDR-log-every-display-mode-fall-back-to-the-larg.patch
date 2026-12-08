@@ -1,0 +1,74 @@
+UWP HDR: log every display mode, fall back to the largest HDR10 mode or the current one
+
+The console reported no HDR10 mode at its current 3840x2160 59.94 Hz. All modes now go to stderr
+with their SMPTE 2084 support; the request takes an HDR10 mode of the same size, else the largest
+HDR10 mode, else the current mode with PQ anyway.
+
+ src/app/uwp_entry.cpp | 42 +++++++++++++++++++++++++++++++-----------
+ 1 file changed, 31 insertions(+), 11 deletions(-)
+
+diff --git a/src/app/uwp_entry.cpp b/src/app/uwp_entry.cpp
+index 19217b3..343e3fd 100644
+--- a/src/app/uwp_entry.cpp
++++ b/src/app/uwp_entry.cpp
+@@ -10,6 +10,7 @@
+ #include <cstdlib>
+ #include <fstream>
+ #include <chrono>
++#include <cstdint>
+ #include <cmath>
+ #include <exception>
+ #include <string>
+@@ -153,22 +154,41 @@ void RequestHdrDisplayMode() {
+     std::fprintf(stderr, "[uwp] hdr: current mode %ux%u %.2f Hz, SMPTE 2084 %d\n",
+                  current.ResolutionWidthInRawPixels(), current.ResolutionHeightInRawPixels(),
+                  current.RefreshRate(), current.IsSmpte2084Supported() ? 1 : 0);
+-    wgdc::HdmiDisplayMode best{nullptr};
++    // Every mode the display offers, to the log: which ones carry HDR10 decides what can be asked.
++    wgdc::HdmiDisplayMode same_size{nullptr};
++    wgdc::HdmiDisplayMode largest{nullptr};
+     for (const wgdc::HdmiDisplayMode& mode : info.GetSupportedDisplayModes()) {
+-      if (!mode.IsSmpte2084Supported() ||
+-          mode.ResolutionWidthInRawPixels() != current.ResolutionWidthInRawPixels() ||
+-          mode.ResolutionHeightInRawPixels() != current.ResolutionHeightInRawPixels()) {
++      const bool pq = mode.IsSmpte2084Supported();
++      std::fprintf(stderr, "[uwp] hdr: mode %ux%u %.2f Hz, %u bpp, color space %d, SMPTE 2084 %d\n",
++                   mode.ResolutionWidthInRawPixels(), mode.ResolutionHeightInRawPixels(),
++                   mode.RefreshRate(), static_cast<unsigned>(mode.BitsPerPixel()),
++                   static_cast<int>(mode.ColorSpace()), pq ? 1 : 0);
++      if (!pq) {
+         continue;
+       }
+-      if (!best || std::abs(mode.RefreshRate() - current.RefreshRate()) <
+-                       std::abs(best.RefreshRate() - current.RefreshRate())) {
+-        best = mode;
++      const auto closer = [&](const wgdc::HdmiDisplayMode& than) {
++        return !than || std::abs(mode.RefreshRate() - current.RefreshRate()) <
++                            std::abs(than.RefreshRate() - current.RefreshRate());
++      };
++      if (mode.ResolutionWidthInRawPixels() == current.ResolutionWidthInRawPixels() &&
++          mode.ResolutionHeightInRawPixels() == current.ResolutionHeightInRawPixels() &&
++          closer(same_size)) {
++        same_size = mode;
++      }
++      const uint64_t pixels = uint64_t(mode.ResolutionWidthInRawPixels()) * mode.ResolutionHeightInRawPixels();
++      const uint64_t largest_pixels =
++          largest ? uint64_t(largest.ResolutionWidthInRawPixels()) * largest.ResolutionHeightInRawPixels()
++                  : 0;
++      if (pixels > largest_pixels || (pixels == largest_pixels && closer(largest))) {
++        largest = mode;
+       }
+     }
+-    if (!best) {
+-      std::fputs("[uwp] hdr: the display offers no HDR10 mode at this resolution\n", stderr);
+-      return;
+-    }
++    // Same size with HDR10, else the largest HDR10 mode, else the current mode asked with PQ anyway.
++    wgdc::HdmiDisplayMode best = same_size ? same_size : largest ? largest : current;
++    std::fprintf(stderr, "[uwp] hdr: choosing %s\n",
++                 same_size ? "an HDR10 mode of the same size"
++                 : largest ? "the largest HDR10 mode"
++                           : "the current mode with PQ (none is marked HDR10)");
+     info.RequestSetCurrentDisplayModeAsync(best, wgdc::HdmiDisplayHdrOption::Eotf2084)
+         .Completed([](const auto& op, const auto&) {
+           bool ok = false;

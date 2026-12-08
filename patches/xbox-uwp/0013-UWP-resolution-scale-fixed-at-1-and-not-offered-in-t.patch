@@ -1,0 +1,52 @@
+UWP: resolution scale fixed at 1 and not offered in the settings overlay
+
+On the Xbox Series X, choosing quality High (scale 2) in the overlay made the GPU thread hit a
+driver BREAKPOINT at the next start (GPU memory is 512 MB in Dev Mode). The driver base returns 1
+on UWP whatever eden.toml says, and the overlay hides the choice.
+
+ src/gpu/xenos/xenos_graphics_driver_base.cpp | 8 ++++++++
+ src/ui/overlay/settings_overlay.cpp          | 3 +++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.cpp b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+index 6fe403e..7581c30 100644
+--- a/src/gpu/xenos/xenos_graphics_driver_base.cpp
++++ b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+@@ -118,11 +118,19 @@ bool XenosGraphicsDriverBase::IsVSyncEnabled() const {
+ }
+ 
+ u32 XenosGraphicsDriverBase::GetResolutionScaleX() const {
++#if REX_PLATFORM_UWP
++  // Xbox Series X Dev Mode: scale 2 crashed the GPU thread (512 MB of GPU memory). Always 1.
++  return 1;
++#endif
+   return static_cast<u32>(std::max<i32>(
+       1, graphics_settings_ != nullptr ? graphics_settings_->resolution_scale_x.Get() : 1));
+ }
+ 
+ u32 XenosGraphicsDriverBase::GetResolutionScaleY() const {
++#if REX_PLATFORM_UWP
++  // Xbox Series X Dev Mode: scale 2 crashed the GPU thread (512 MB of GPU memory). Always 1.
++  return 1;
++#endif
+   return static_cast<u32>(std::max<i32>(
+       1, graphics_settings_ != nullptr ? graphics_settings_->resolution_scale_y.Get() : 1));
+ }
+diff --git a/src/ui/overlay/settings_overlay.cpp b/src/ui/overlay/settings_overlay.cpp
+index 205a6bd..0601bd3 100644
+--- a/src/ui/overlay/settings_overlay.cpp
++++ b/src/ui/overlay/settings_overlay.cpp
+@@ -481,10 +481,13 @@ bool SettingsOverlayDialog::DrawSimple(ImGuiIO& io) {
+         {"0", tr.fps_normal}, {"45", "45"}, {"40", "40"}, {"30", tr.fps_battery}};
+     choice(tr.fps, kFps, kFpsChoices);
+ 
++#if !REX_PLATFORM_UWP
++    // Not offered on UWP: the Xbox runs out of GPU memory above 1 and the driver forces 1 there.
+     static constexpr const char* kScale[] = {"gpu.resolution_scale_x", "gpu.resolution_scale_y"};
+     const SimpleChoice kScaleChoices[] = {
+         {"1", tr.quality_normal}, {"2", tr.quality_high}, {"3", tr.quality_very_high}};
+     choice(tr.quality, kScale, kScaleChoices);
++#endif
+ 
+     static constexpr const char* kSmooth[] = {"gpu.xenos.swap_post_effect"};
+     const SimpleChoice kSmoothChoices[] = {

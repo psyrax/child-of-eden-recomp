@@ -1,0 +1,225 @@
+D3D12: keep driver compiled pipelines between runs (ID3D12PipelineLibrary)
+
+Stored pipelines were compiled by the driver again on every start (about 30 s on the console).
+They now go to shaders/local/<title>.d3d12.plib: loaded when the driver accepts the library,
+stored after creation, saved after the startup preparation, every 60 s with new pipelines and at
+shutdown (temp file and rename). A library the driver rejects is replaced with an empty one.
+Windows PC, 520 pipelines: 2569 ms first start, 560 ms second (519 loaded), 13.8 MB.
+
+ src/gpu/xenos/d3d12/pipeline_cache.cpp | 145 ++++++++++++++++++++++++-
+ src/gpu/xenos/d3d12/pipeline_cache.h   |  20 ++++
+ 2 files changed, 164 insertions(+), 1 deletion(-)
+
+diff --git a/src/gpu/xenos/d3d12/pipeline_cache.cpp b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+index 0c9675a..134af45 100644
+--- a/src/gpu/xenos/d3d12/pipeline_cache.cpp
++++ b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+@@ -229,6 +229,9 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+                                             bool blocking) {
+   ShutdownShaderStorage();
+ 
++  OpenPipelineLibrary(cache_root / "shaders" / "local" /
++                      std::format("{:08X}.d3d12.plib", title_id));
++
+   // The UI shows a progress screen while stored shaders and pipelines are prepared.
+   ShaderPreparationProgress& progress = GetShaderPreparationProgress();
+   progress.total.store(0, std::memory_order_relaxed);
+@@ -672,6 +675,9 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+         pipelines_created,
+         (rex::Clock::GetHostTickCount() - pipeline_creation_start) * 1000 /
+             rex::Clock::GetHostTickFrequency());
++    REXGPU_INFO("Pipeline library: {} of them loaded already compiled",
++                pipeline_library_loaded_.load(std::memory_order_relaxed));
++    SavePipelineLibrary();
+     platform::ResetStorageFile(
+         storage_.pipeline_file, storage_.pipeline_file_path,
+         static_cast<u64>(sizeof(pipeline_storage_file_header) +
+@@ -698,9 +704,116 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+ 
+ void PipelineCache::ShutdownShaderStorage() {
+   storage_.Shutdown();
++  SavePipelineLibrary();
++  {
++    std::lock_guard<std::mutex> lock(pipeline_library_mutex_);
++    pipeline_library_.Reset();
++    pipeline_library_blob_.clear();
++  }
++}
++
++void PipelineCache::OpenPipelineLibrary(const std::filesystem::path& path) {
++  std::lock_guard<std::mutex> lock(pipeline_library_mutex_);
++  pipeline_library_.Reset();
++  pipeline_library_blob_.clear();
++  pipeline_library_path_ = path;
++  pipeline_library_unsaved_ = 0;
++  pipeline_library_saved_ticks_ = rex::Clock::GetHostTickCount();
++  pipeline_library_loaded_.store(0, std::memory_order_relaxed);
++  Microsoft::WRL::ComPtr<ID3D12Device1> device;
++  if (FAILED(command_processor_.GetD3D12Provider().GetDevice()->QueryInterface(
++          IID_PPV_ARGS(&device)))) {
++    REXGPU_INFO("Pipeline library: ID3D12Device1 not available, not used");
++    return;
++  }
++  std::error_code ec;
++  std::filesystem::create_directories(path.parent_path(), ec);
++  {
++    std::ifstream file(path, std::ios::binary | std::ios::ate);
++    if (file) {
++      const auto size = static_cast<size_t>(file.tellg());
++      pipeline_library_blob_.resize(size);
++      file.seekg(0);
++      if (!file.read(reinterpret_cast<char*>(pipeline_library_blob_.data()), size)) {
++        pipeline_library_blob_.clear();
++      }
++    }
++  }
++  HRESULT hr = E_FAIL;
++  if (!pipeline_library_blob_.empty()) {
++    hr = device->CreatePipelineLibrary(pipeline_library_blob_.data(),
++                                       pipeline_library_blob_.size(),
++                                       IID_PPV_ARGS(&pipeline_library_));
++    if (SUCCEEDED(hr)) {
++      REXGPU_INFO("Pipeline library: opened {} ({} KB)", rex::string::PathToUTF8(path),
++                  pipeline_library_blob_.size() >> 10);
++      return;
++    }
++    // D3D12_ERROR_DRIVER_VERSION_MISMATCH or ADAPTER_NOT_FOUND after a driver or system update.
++    REXGPU_WARN("Pipeline library: {} rejected (0x{:08X}), starting an empty one",
++                rex::string::PathToUTF8(path), static_cast<u32>(hr));
++    pipeline_library_blob_.clear();
++  }
++  hr = device->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&pipeline_library_));
++  if (FAILED(hr)) {
++    pipeline_library_.Reset();
++    REXGPU_INFO("Pipeline library: not supported (0x{:08X}), not used", static_cast<u32>(hr));
++    return;
++  }
++  REXGPU_INFO("Pipeline library: new, will be saved to {}", rex::string::PathToUTF8(path));
++}
++
++void PipelineCache::SavePipelineLibrary() {
++  std::vector<u8> data;
++  std::filesystem::path path;
++  {
++    std::lock_guard<std::mutex> lock(pipeline_library_mutex_);
++    if (!pipeline_library_ || !pipeline_library_unsaved_) {
++      return;
++    }
++    data.resize(pipeline_library_->GetSerializedSize());
++    if (data.empty() || FAILED(pipeline_library_->Serialize(data.data(), data.size()))) {
++      REXGPU_WARN("Pipeline library: serialization failed, not saved");
++      return;
++    }
++    pipeline_library_unsaved_ = 0;
++    pipeline_library_saved_ticks_ = rex::Clock::GetHostTickCount();
++    path = pipeline_library_path_;
++  }
++  // Written beside and renamed, so a stop mid-write leaves the previous library.
++  std::filesystem::path temp = path;
++  temp += ".tmp";
++  {
++    std::ofstream file(temp, std::ios::binary | std::ios::trunc);
++    if (!file.write(reinterpret_cast<const char*>(data.data()), data.size())) {
++      REXGPU_WARN("Pipeline library: could not write {}", rex::string::PathToUTF8(temp));
++      return;
++    }
++  }
++  std::error_code ec;
++  std::filesystem::rename(temp, path, ec);
++  if (ec) {
++    REXGPU_WARN("Pipeline library: could not replace {}: {}", rex::string::PathToUTF8(path),
++                ec.message());
++    return;
++  }
++  REXGPU_INFO("Pipeline library: saved {} KB", data.size() >> 10);
+ }
+ 
+ void PipelineCache::EndSubmission() {
++  {
++    bool save = false;
++    {
++      std::lock_guard<std::mutex> lock(pipeline_library_mutex_);
++      save = pipeline_library_unsaved_ &&
++             rex::Clock::GetHostTickCount() - pipeline_library_saved_ticks_ >
++                 rex::Clock::GetHostTickFrequency() * 60;
++    }
++    // The console can stop a suspended app without notice, so new pipelines are saved as they come.
++    if (save) {
++      SavePipelineLibrary();
++    }
++  }
+   if (storage_.shader_file_flush_needed || storage_.pipeline_file_flush_needed) {
+     {
+       std::lock_guard<std::mutex> lock(storage_.write_request_lock);
+@@ -2721,9 +2834,39 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
+   }
+ 
+   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+-  ID3D12PipelineState* state;
++  ID3D12PipelineState* state = nullptr;
++  // Library key: everything the description is made of, the shader bytecode included.
++  std::wstring library_name;
++  if (pipeline_library_) {
++    XXH3_state_t hash_state;
++    XXH3_64bits_reset(&hash_state);
++    XXH3_64bits_update(&hash_state, &description, sizeof(description));
++    XXH3_64bits_update(&hash_state, state_desc.VS.pShaderBytecode, state_desc.VS.BytecodeLength);
++    if (state_desc.PS.pShaderBytecode) {
++      XXH3_64bits_update(&hash_state, state_desc.PS.pShaderBytecode,
++                         state_desc.PS.BytecodeLength);
++    }
++    if (state_desc.GS.pShaderBytecode) {
++      XXH3_64bits_update(&hash_state, state_desc.GS.pShaderBytecode,
++                         state_desc.GS.BytecodeLength);
++    }
++    library_name = std::format(L"{:016X}", XXH3_64bits_digest(&hash_state));
++    if (SUCCEEDED(pipeline_library_->LoadGraphicsPipeline(library_name.c_str(), &state_desc,
++                                                          IID_PPV_ARGS(&state)))) {
++      pipeline_library_loaded_.fetch_add(1, std::memory_order_relaxed);
++      return state;
++    }
++    state = nullptr;
++  }
+   const auto eden_diag_start = std::chrono::steady_clock::now();
+   const HRESULT eden_create_result = device->CreateGraphicsPipelineState(&state_desc, IID_PPV_ARGS(&state));
++  if (SUCCEEDED(eden_create_result) && pipeline_library_) {
++    std::lock_guard<std::mutex> lock(pipeline_library_mutex_);
++    // E_INVALIDARG when another thread stored the same pipeline first.
++    if (SUCCEEDED(pipeline_library_->StorePipeline(library_name.c_str(), state))) {
++      ++pipeline_library_unsaved_;
++    }
++  }
+   // eden: stutter diagnostics (IssueSwap reads it).
+   eden_diag_pipelines.fetch_add(1, std::memory_order_relaxed);
+   eden_diag_pipelines_us.fetch_add(
+diff --git a/src/gpu/xenos/d3d12/pipeline_cache.h b/src/gpu/xenos/d3d12/pipeline_cache.h
+index a9ad98b..7300d03 100644
+--- a/src/gpu/xenos/d3d12/pipeline_cache.h
++++ b/src/gpu/xenos/d3d12/pipeline_cache.h
+@@ -420,6 +420,26 @@ class PipelineCache {
+    */
+   size_t creation_threads_shutdown_from_ = SIZE_MAX;
+   std::vector<std::unique_ptr<rex::platform::Thread>> creation_threads_;
++
++  /**
++   * Pipelines compiled by the driver, kept between runs in shaders/local (ID3D12PipelineLibrary),
++   * so stored pipelines load instead of compiling again. Device and driver specific: a library
++   * the driver rejects is replaced with an empty one. Null when the device has no library support.
++   */
++  Microsoft::WRL::ComPtr<ID3D12PipelineLibrary> pipeline_library_;
++  /** The serialized library the current one was created from; must outlive it. */
++  std::vector<u8> pipeline_library_blob_;
++  std::filesystem::path pipeline_library_path_;
++  /** Guards StorePipeline and Serialize, which must not run at the same time. */
++  std::mutex pipeline_library_mutex_;
++  /** Pipelines stored since the last save. Protected with pipeline_library_mutex_. */
++  u32 pipeline_library_unsaved_ = 0;
++  u64 pipeline_library_saved_ticks_ = 0;
++  std::atomic<u32> pipeline_library_loaded_{0};
++
++  void OpenPipelineLibrary(const std::filesystem::path& path);
++  /** Writes the library when pipelines were stored since the last save. */
++  void SavePipelineLibrary();
+ };
+ 
+ }  // namespace rex::gpu::d3d12

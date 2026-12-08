@@ -1,0 +1,368 @@
+UWP: runs as a packaged app on Windows 11 (D3D12, CoreWindow, 59.9 fps in a level)
+
+- rexbase exports WINAPI_FAMILY_APP / REX_PLATFORM_UWP and /APPCONTAINER to its
+  consumers, so the title's own sources build for the app partition too.
+- The project reuses desktop-generated recompiled sources when the recompiler
+  tool is not part of the build (UWP).
+- UWP entry: stdout/stderr to LocalState\stdout.txt and stderr.txt (one file
+  each; a stream left closed makes the CRT fast-fail), optional LocalState\env.txt
+  for test environment variables.
+- XAudio2 starts on silence; the fill callback runs only on the feeder thread.
+- WGI driver: EDEN_PAD_SCRIPT test pad in slot 0, same format as the SDL3 one.
+
+ CMakeLists.txt                           |  8 ++
+ cmake/rexglue_project.cmake              | 26 +++++--
+ src/app/uwp_entry.cpp                    | 61 +++++++++++++++
+ src/apu/xaudio2/xaudio2_audio_driver.cpp |  8 +-
+ src/hid/wgi/wgi_input_driver.cpp         | 97 +++++++++++++++++++++++-
+ 5 files changed, 187 insertions(+), 13 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ad8daf1..ecf6af4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -317,6 +317,14 @@ add_compile_options(
+ )
+ 
+ add_subdirectory(src/base)
++if (REXGLUE_UWP)
++  # Consumers (the title's executable and its hooks, built in the parent project) must compile for
++  # the same partition and link as app container images; directory-scoped settings do not reach them.
++  target_compile_definitions(
++    rexbase PUBLIC WINAPI_FAMILY=WINAPI_FAMILY_APP _WIN32_WINNT=0x0A00 REX_PLATFORM_UWP=1
++  )
++  target_link_options(rexbase INTERFACE "LINKER:/APPCONTAINER")
++endif ()
+ add_subdirectory(src/xenos)
+ add_subdirectory(src/ppc)
+ add_subdirectory(src/filesystem)
+diff --git a/cmake/rexglue_project.cmake b/cmake/rexglue_project.cmake
+index 9a835b4..5471a0a 100644
+--- a/cmake/rexglue_project.cmake
++++ b/cmake/rexglue_project.cmake
+@@ -98,14 +98,24 @@ macro (rexglue_project name)
+   if (REXGLUE_RECOMP_MAX_FILE_SIZE)
+     set(_rexglue_codegen_max_file_size MAX_FILE_SIZE "${REXGLUE_RECOMP_MAX_FILE_SIZE}")
+   endif ()
+-  rexglue_add_codegen(
+-    ${name}_codegen
+-    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/${name}_manifest.toml"
+-    OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${_rexglue_project_OUTPUT_DIR}"
+-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+-    TOOL $<TARGET_FILE:rex::rexglue> ${_rexglue_codegen_max_file_size}
+-    SOURCES ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES}
+-  )
++  if (REXGLUE_UWP AND NOT TARGET rex::rexglue)
++    # The recompiler is a desktop tool and is not part of a UWP build: the generated sources must
++    # already be in place (made by a desktop build of the same SDK version).
++    if (NOT REXGLUE_ENTRYPOINT_GENERATED_SOURCES)
++      message(FATAL_ERROR "UWP build: no generated sources in ${_rexglue_project_OUTPUT_DIR}; "
++                          "run the codegen with a desktop build of the SDK first")
++    endif ()
++    add_custom_target(${name}_codegen)
++  else ()
++    rexglue_add_codegen(
++      ${name}_codegen
++      MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/${name}_manifest.toml"
++      OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${_rexglue_project_OUTPUT_DIR}"
++      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
++      TOOL $<TARGET_FILE:rex::rexglue> ${_rexglue_codegen_max_file_size}
++      SOURCES ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES}
++    )
++  endif ()
+ 
+   # Include DLL module shared library targets if codegen has generated them
+   if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_rexglue_project_OUTPUT_DIR}/dll_targets.cmake")
+diff --git a/src/app/uwp_entry.cpp b/src/app/uwp_entry.cpp
+index 7f78781..4a4420f 100644
+--- a/src/app/uwp_entry.cpp
++++ b/src/app/uwp_entry.cpp
+@@ -6,9 +6,15 @@
+ 
+ #include <rex/app/app.h>
+ 
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <string>
++
+ #include <winrt/Windows.ApplicationModel.Activation.h>
+ #include <winrt/Windows.ApplicationModel.Core.h>
+ #include <winrt/Windows.Foundation.h>
++#include <winrt/Windows.Storage.h>
+ #include <winrt/Windows.UI.Core.h>
+ 
+ namespace rex::app::detail {
+@@ -18,6 +24,58 @@ namespace {
+ namespace wamc = winrt::Windows::ApplicationModel::Core;
+ namespace wuc = winrt::Windows::UI::Core;
+ 
++/**
++ * A launched UWP app gets no environment of its own choosing. For tests, LocalState\env.txt may
++ * hold KEY=VALUE lines (# starts a comment) that are set before the title starts.
++ */
++std::wstring LocalFolder() {
++  try {
++    return std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path());
++  } catch (const winrt::hresult_error&) {
++    return {};
++  }
++}
++
++/**
++ * A UWP app has no console, so the CRT streams have no file behind them. stdout goes to
++ * LocalState\\stdout.txt and stderr to LocalState\\stderr.txt, replaced each run. Each stream gets its
++ * own file: reopening both onto one file can fail and leave the stream closed, and the next write to
++ * a closed stream aborts in the CRT (invalid parameter, fast fail 5).
++ */
++void RedirectStandardStreams(const std::wstring& folder) {
++  if (folder.empty()) {
++    return;
++  }
++  FILE* out = nullptr;
++  if (_wfreopen_s(&out, (folder + L"\\stdout.txt").c_str(), L"w", stdout) == 0 && out) {
++    std::setvbuf(stdout, nullptr, _IONBF, 0);  // the CRT treats _IOLBF as full buffering
++    std::fputs("[uwp] stdout redirected\n", stdout);
++  }
++  FILE* err = nullptr;
++  if (_wfreopen_s(&err, (folder + L"\\stderr.txt").c_str(), L"w", stderr) == 0 && err) {
++    std::setvbuf(stderr, nullptr, _IONBF, 0);
++    std::fputs("[uwp] stderr redirected\n", stderr);
++  }
++}
++
++void LoadTestEnvironment(const std::wstring& folder) {
++  if (folder.empty()) {
++    return;
++  }
++  std::wifstream file(folder + L"\\env.txt");
++  std::wstring line;
++  while (std::getline(file, line)) {
++    if (!line.empty() && line.back() == L'\r') {
++      line.pop_back();
++    }
++    const size_t eq = line.find(L'=');
++    if (line.empty() || line[0] == L'#' || eq == std::wstring::npos || eq == 0) {
++      continue;
++    }
++    _wputenv_s(line.substr(0, eq).c_str(), line.substr(eq + 1).c_str());
++  }
++}
++
+ struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFrameworkView> {
+   View(int (*body)(), int* result) : body_(body), result_(result) {}
+ 
+@@ -36,6 +94,9 @@ struct View : winrt::implements<View, wamc::IFrameworkViewSource, wamc::IFramewo
+     // Deliver the activation before the title starts its own initialization.
+     wuc::CoreWindow::GetForCurrentThread().Dispatcher().ProcessEvents(
+         wuc::CoreProcessEventsOption::ProcessAllIfPresent);
++    const std::wstring folder = LocalFolder();
++    RedirectStandardStreams(folder);
++    LoadTestEnvironment(folder);
+     *result_ = body_();
+   }
+ 
+diff --git a/src/apu/xaudio2/xaudio2_audio_driver.cpp b/src/apu/xaudio2/xaudio2_audio_driver.cpp
+index f0c9ee3..b259915 100644
+--- a/src/apu/xaudio2/xaudio2_audio_driver.cpp
++++ b/src/apu/xaudio2/xaudio2_audio_driver.cpp
+@@ -101,8 +101,10 @@ class XAudio2AudioDriver final : public IAudioDriver, private IXAudio2VoiceCallb
+     }
+     buffer_done_ = CreateEventExW(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE);
+     running_ = true;
++    // Start on silence: the fill callback runs only on the feeder thread, never inside OpenDevice,
++    // whose caller may hold locks the callback takes (as with SDL's own audio thread).
+     for (u32 i = 0; i < kQueuedBuffers; ++i) {
+-      Submit(i);
++      Submit(i, false);
+     }
+     voice_->Start(0);
+     feeder_ = std::jthread([this](const std::stop_token& stop) { Feed(stop); });
+@@ -135,9 +137,9 @@ class XAudio2AudioDriver final : public IAudioDriver, private IXAudio2VoiceCallb
+   bool IsDeviceLost() const override { return device_lost_.load(); }
+ 
+  private:
+-  void Submit(u32 index) {
++  void Submit(u32 index, bool fill = true) {
+     std::vector<f32>& buffer = buffers_[index];
+-    if (fill_) {
++    if (fill && fill_) {
+       fill_(std::span<f32>(buffer.data(), buffer.size()), channels_);
+     }
+     XAUDIO2_BUFFER xbuffer{};
+diff --git a/src/hid/wgi/wgi_input_driver.cpp b/src/hid/wgi/wgi_input_driver.cpp
+index 54a66ca..8384087 100644
+--- a/src/hid/wgi/wgi_input_driver.cpp
++++ b/src/hid/wgi/wgi_input_driver.cpp
+@@ -14,11 +14,14 @@
+ #include <chrono>
+ #include <cmath>
+ #include <condition_variable>
++#include <cstdlib>
+ #include <memory>
+ #include <mutex>
+ #include <span>
++#include <string>
+ #include <string_view>
+ #include <thread>
++#include <vector>
+ 
+ #include <winrt/Windows.Foundation.Collections.h>
+ #include <winrt/Windows.Foundation.h>
+@@ -93,6 +96,70 @@ i16 ToThumb(double value) {
+   return static_cast<i16>(std::lround(scaled));
+ }
+ 
++/**
++ * Test pad, same format as the SDL3 driver's: EDEN_PAD_SCRIPT="ms:button:duration_ms,..." with ms
++ * counted from driver start. Buttons: start, a, b, x, y, up, down, left, right. When set, the
++ * scripted pad takes slot 0 and real pads take the slots after it.
++ */
++struct PadScript {
++  struct Step {
++    u64 at;
++    u64 until;
++    u16 button;
++  };
++  std::vector<Step> steps;
++  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++
++  static PadScript FromEnvironment() {
++    PadScript script;
++    const char* env = std::getenv("EDEN_PAD_SCRIPT");
++    const std::string text = env ? env : "";
++    size_t pos = 0;
++    while (pos < text.size()) {
++      const size_t end = std::min(text.find(',', pos), text.size());
++      const std::string item = text.substr(pos, end - pos);
++      pos = end + 1;
++      const size_t c1 = item.find(':');
++      const size_t c2 = item.find(':', c1 == std::string::npos ? 0 : c1 + 1);
++      if (c1 == std::string::npos || c2 == std::string::npos) {
++        continue;
++      }
++      const std::string name = item.substr(c1 + 1, c2 - c1 - 1);
++      u16 button = 0;
++      if (name == "start") button = kStart;
++      else if (name == "a") button = kA;
++      else if (name == "b") button = kB;
++      else if (name == "x") button = kX;
++      else if (name == "y") button = kY;
++      else if (name == "up") button = kDpadUp;
++      else if (name == "down") button = kDpadDown;
++      else if (name == "left") button = kDpadLeft;
++      else if (name == "right") button = kDpadRight;
++      if (!button) {
++        continue;
++      }
++      const u64 at = std::strtoull(item.c_str(), nullptr, 10);
++      script.steps.push_back({at, at + std::strtoull(item.c_str() + c2 + 1, nullptr, 10), button});
++    }
++    return script;
++  }
++
++  bool Active() const { return !steps.empty(); }
++
++  u16 Buttons() const {
++    const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
++                                         std::chrono::steady_clock::now() - start)
++                                         .count());
++    u16 down = 0;
++    for (const Step& step : steps) {
++      if (now >= step.at && now < step.until) {
++        down |= step.button;
++      }
++    }
++    return down;
++  }
++};
++
+ }  // namespace
+ 
+ class WgiInputDriver final : public IInputDriver {
+@@ -100,6 +167,8 @@ class WgiInputDriver final : public IInputDriver {
+   std::string_view GetName() const override { return "wgi"; }
+ 
+   [[nodiscard]] Result<void> Initialize(IDriverContext&) override {
++    script_ = PadScript::FromEnvironment();
++    first_real_slot_ = script_.Active() ? 1 : 0;
+     try {
+       Poll();
+     } catch (const winrt::hresult_error& error) {
+@@ -139,6 +208,15 @@ class WgiInputDriver final : public IInputDriver {
+     out.clear();
+     std::lock_guard lock(pads_mutex_);
+     for (u32 slot = 0; slot < kSlotCount; ++slot) {
++      if (slot == 0 && script_.Active()) {
++        PadDevice device;
++        device.id = DeviceForSlot(0);
++        device.name = "Scripted test pad";
++        device.info.type = PadType::kX360;
++        device.identity.xinput_slot = 0;
++        out.push_back(std::move(device));
++        continue;
++      }
+       if (!pads_[slot]) {
+         continue;
+       }
+@@ -152,6 +230,11 @@ class WgiInputDriver final : public IInputDriver {
+   }
+ 
+   [[nodiscard]] Result<PadState> GetDeviceState(PadDeviceID id) override {
++    if (IsScripted(id)) {
++      PadState state;
++      state.buttons = script_.Buttons();
++      return state;
++    }
+     const wgi::Gamepad pad = PadFor(id);
+     if (!pad) {
+       return std::unexpected(NotConnected());
+@@ -169,7 +252,7 @@ class WgiInputDriver final : public IInputDriver {
+   }
+ 
+   [[nodiscard]] Result<PadCapabilities> GetDeviceCapabilities(PadDeviceID id) override {
+-    if (!PadFor(id)) {
++    if (!IsScripted(id) && !PadFor(id)) {
+       return std::unexpected(NotConnected());
+     }
+     PadCapabilities caps;
+@@ -189,6 +272,9 @@ class WgiInputDriver final : public IInputDriver {
+ 
+   [[nodiscard]] Result<void> SetDeviceVibration(PadDeviceID id,
+                                                 const PadVibration& vibration) override {
++    if (IsScripted(id)) {
++      return {};
++    }
+     wgi::Gamepad pad = PadFor(id);
+     if (!pad) {
+       return std::unexpected(NotConnected());
+@@ -201,6 +287,11 @@ class WgiInputDriver final : public IInputDriver {
+   }
+ 
+  private:
++  bool IsScripted(PadDeviceID id) const {
++    u32 slot = 0;
++    return script_.Active() && SlotForDevice(id, &slot) && slot == 0;
++  }
++
+   wgi::Gamepad PadFor(PadDeviceID id) {
+     u32 slot = 0;
+     if (!SlotForDevice(id, &slot)) {
+@@ -232,7 +323,7 @@ class WgiInputDriver final : public IInputDriver {
+       if (std::find(pads_.begin(), pads_.end(), pad) != pads_.end()) {
+         continue;
+       }
+-      const auto free = std::find(pads_.begin(), pads_.end(), nullptr);
++      const auto free = std::find(pads_.begin() + first_real_slot_, pads_.end(), nullptr);
+       if (free == pads_.end()) {
+         break;
+       }
+@@ -244,6 +335,8 @@ class WgiInputDriver final : public IInputDriver {
+     }
+   }
+ 
++  PadScript script_;
++  u32 first_real_slot_ = 0;
+   std::mutex pads_mutex_;
+   std::array<wgi::Gamepad, kSlotCount> pads_{nullptr, nullptr, nullptr, nullptr};
+   std::atomic<u64> revision_{1};
