@@ -26,6 +26,7 @@ patches only touch `src/gpu/xenos/d3d12/` and `host/d3d12/`, so the Linux build 
 | `0014-d3d12-hdr-prototype` | HDR on D3D12, only with `EDEN_HDR=1`: the final merge, which clips the FP16 scene into an 8-bit target, is drawn again into a host FP16 "shadow" texture, then composed over the SDR image into an scRGB swap chain |
 | `0015-d3d12-hdr-shadow-follows-overlays` | HDR on D3D12: the shadow also follows the draws over the final merge (objects, particles, UI) with the same depth test |
 | `0016-vulkan-hdr` | HDR on Vulkan: port of 0014 and 0015 (scRGB swap chain through `VK_EXT_swapchain_colorspace`, compose pass in SPIR-V). Falls back to SDR with one warning when the surface has no scRGB |
+| `0017-xma-zero-capacity-output-buffer` | An XMA context kicked with an output buffer of 0 blocks is skipped instead of dividing by zero in `XMAContext::Work` (SIGFPE at the end of the Matrix boss, issue #1) |
 
 The reasoning and measurements behind each change are in `docs/ARCHITECTURE.md` and `docs/DEVLOG.md`.
 

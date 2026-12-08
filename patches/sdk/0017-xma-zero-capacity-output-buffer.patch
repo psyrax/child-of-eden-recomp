@@ -1,0 +1,30 @@
+eden: XMA context kicked with an output buffer of 0 blocks no longer divides by zero
+
+XMAContext::Work built the output ring buffer from output_buffer_block_count without checking it. With 0 blocks the
+ring buffer has capacity 0 and RingBuffer::SetReadOffset() computes "offset % 0": SIGFPE, the whole process dies.
+Seen at the end of the Matrix boss (issue #1, crash eden_006: div in XMAContext::Work called from
+XMADecoder::WriteRegister, divisor 0). Decode() already rejected 0 blocks, but only after Work had divided.
+Now Work returns early (nothing to write into), with a warning for the first 20 cases.
+
+diff --git a/src/kernel/xma/context.cpp b/src/kernel/xma/context.cpp
+index 6062a59..f22d95a 100644
+--- a/src/kernel/xma/context.cpp
++++ b/src/kernel/xma/context.cpp
+@@ -98,6 +98,17 @@ bool XMAContext::Work() {
+     return true;
+   }
+ 
++  // eden: a context kicked with a valid output buffer of 0 blocks used to crash the process: the ring buffer below gets
++  // capacity 0 and SetReadOffset() takes "offset % 0" (SIGFPE). Seen at the end of the Matrix boss (issue #1). With no
++  // room to write, there is nothing to decode: leave the context as it is, like the hardware would.
++  if (!data.output_buffer_block_count) {
++    static std::atomic<u32> warnings{0};
++    if (warnings.fetch_add(1) < 20) {
++      REXAPU_WARN("XMAContext {}: kicked with output_buffer_block_count = 0; skipped (would divide by zero)", GetID());
++    }
++    return true;
++  }
++
+   memory::RingBuffer output_rb = PrepareOutputRingBuffer(&data);
+ 
+   if (data.IsConsumeOnlyContext()) {
