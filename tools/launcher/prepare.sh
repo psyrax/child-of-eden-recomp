@@ -99,7 +99,8 @@ for l in sdk toolchain sysroot tools; do ln -sfn "$R/$l" $l; done; ln -sfn ../as
 if [ ! -f .codegen-done ]; then
   say 0.16 "Translating the game's code"
   rm -rf ./project; mkdir project && cp -r "$R/game/." project/ || fail "Could not prepare the build folder. Is the disk full?"
-  ( cd project && LD_LIBRARY_PATH="$R/sdk/lib" ../sdk/bin/rexglue codegen eden_manifest.toml ) >> "$LOG" 2>&1 \
+  # Without REX_LOG_FILE_NAME the tool logs next to itself, or in the player's ~/.config if the release is read-only.
+  ( cd project && REX_LOG_FILE_NAME="$DATA/logs/codegen.log" LD_LIBRARY_PATH="$R/sdk/lib" ../sdk/bin/rexglue codegen eden_manifest.toml ) >> "$LOG" 2>&1 \
     || fail "Translating the game's code failed. See $LOG."
   [ -f project/generated/default/sources.cmake ] || fail "Translating the game's code left no output. See $LOG."
   sync -f . && touch .codegen-done
