@@ -83,7 +83,7 @@ if [ $extracted = 0 ]; then
     cp -r --reflink=auto "$GAME" "$DATA/assets.partial" 2>> "$LOG" || fail "Could not copy the game's files. See $LOG."
   else
     "$R/tools/eden-prep" extract "$GAME" "$DATA/assets.partial" 2>> "$LOG" \
-      | awk '{printf "progress %.3f Unpacking your disc\n", 0.02 + $2 * 0.13; fflush()}' || fail "Unpacking failed: $(tail -1 "$LOG")"
+      | while read -r _ f; do f=$((10#${f/./})); printf 'progress 0.%03d Unpacking your disc\n' $((20 + f * 130 / 100)); done || fail "Unpacking failed: $(tail -1 "$LOG")"
   fi
   [ "$(sha "$DATA/assets.partial/default.xex")" = $XEX_SHA ] || fail "The unpacked files are damaged. Press Set Up again."
   mv "$DATA/assets.partial" "$DATA/assets" && sync -f "$DATA" && echo $XEX_SHA > "$DATA/.extracted" || fail "Cannot write to $DATA."
@@ -141,7 +141,10 @@ mv build.ninja.new build.ninja
 say 0.25 "Compiling the game (this takes a while)"
 # "stage.log" holds only this run, so an old error is never reported again.
 NINJA_STATUS='@%f/%t@ ' toolchain/bin/ninja -j "$JOBS" 2>&1 | tee stage.log \
-  | awk -F'[@/]' '/^@/ {p=int($2*200/$3); if (p!=q) {q=p; printf "progress %.3f Compiling the game (%d of %d)\n", 0.25+0.72*$2/$3, $2, $3; fflush()}}'
+  | while IFS='@/ ' read -r e n t _; do   # not awk: mawk holds its input back and the bar would freeze
+      [[ -z "$e" && "$n" =~ ^[0-9]+$ && "$t" =~ ^[0-9]+$ ]] || continue
+      printf 'progress 0.%03d Compiling the game (%d of %d)\n' $((250 + 720 * n / t)) "$n" "$t"
+    done
 rc=${PIPESTATUS[0]}; cat stage.log >> "$LOG"
 if [ "$rc" != 0 ]; then
   grep -E 'error:|Killed|No space left' stage.log | tail -3
