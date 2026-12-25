@@ -1,0 +1,30 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Child of Eden",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Child of Eden disc image (.iso), USA, Europe version, for Xbox 360.",
+      "help": "The game is built on this computer from your own disc. It takes several minutes.",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] },
+        { "type": "folder" }
+      ],
+      "check": { "xdvdfs": "default.xex", "file": "default.xex" }
+    }
+  ],
+  "prepare": {
+    "program": ["prepare.sh"],
+    "args": ["--game={input:game}", "--data={data}"],
+    "label": "Building the game from your disc",
+    "done": ["{data}/ready", "{data}/bin/eden"],
+    "keeps_copy": true
+  },
+  "start": { "program": ["start.sh"] },
+  "folders": { "game": [{ "path": "{data}/assets" }] },
+  "saves": ["{data}/user"],
+  "system": {
+    "linux": { "glibc": "2.39", "graphics": { "vulkan": "1.3" } }
+  }
+}
