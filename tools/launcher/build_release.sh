@@ -19,7 +19,7 @@ R=/l/release; find "$R" -mindepth 1 -delete
 echo "== SDK $(date +%T)"
 F="--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/14"
 cmake -S /sdk -B /l/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="$F" -DCMAKE_CXX_FLAGS="$F" -DCMAKE_INSTALL_PREFIX="$R/sdk" -DCMAKE_INSTALL_LIBDIR=lib \
-  -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_ENABLE_PERF_COUNTERS=ON > /l/cmake.log 2>&1 || { tail -30 /l/cmake.log; exit 11; }
+  -DVulkan_INCLUDE_DIR=/usr/local/include -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_ENABLE_PERF_COUNTERS=ON > /l/cmake.log 2>&1 || { tail -30 /l/cmake.log; exit 11; }
 cmake --build /l/build -j "$JOBS" > /l/build.log 2>&1 || { grep -E "error|FAILED" /l/build.log | head -20; exit 12; }
 cmake --install /l/build > /l/install.log 2>&1 || { tail /l/install.log; exit 13; }
 echo "== helper $(date +%T)"

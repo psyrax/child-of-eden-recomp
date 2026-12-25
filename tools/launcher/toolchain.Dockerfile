@@ -39,7 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libvulkan-dev l
 # rexglue-sdk needs Vulkan headers >= 1.4.313 on x86_64 and Ubuntu 24.04 ships 1.3.275: headers only, from Khronos/AMD.
 RUN git clone --quiet --depth 1 --branch v1.4.341 https://github.com/KhronosGroup/Vulkan-Headers /src/vkh \
   && test "$(git -C /src/vkh rev-parse HEAD)" = b5c8f996196ba4aa6d8f97e52b5d3b6e70f7e4e2 \
-  && cmake -S /src/vkh -B /b/vkh -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_INSTALL_PREFIX=/usr/local && cmake --install /b/vkh \
+  && cmake -S /src/vkh -B /b/vkh -G Ninja -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_INSTALL_PREFIX=/usr/local && cmake --install /b/vkh \
   && git clone --quiet --depth 1 --branch v3.3.0 https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator /src/vma \
   && test "$(git -C /src/vma rev-parse HEAD)" = 1d8f600fd424278486eade7ed3e877c99f0846b1 \
   && install -m 644 /src/vma/include/vk_mem_alloc.h /usr/local/include/ && rm -rf /src /b

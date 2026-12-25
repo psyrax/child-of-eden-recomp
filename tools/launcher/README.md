@@ -22,7 +22,7 @@ docker build -t eden-recomp:launcher-toolchain -f tools/launcher/toolchain.Docke
 EDEN_GAME=work/game tools/launcher/build_release.sh --archive   # EDEN_GAME: also compare against your disc's files
 ```
 
-Without the launcher: `./prepare.sh --game=<disc.iso>` and then `./start.sh`.
+The player needs glibc 2.39 or newer and the X11 and Wayland client libraries, which any desktop has. Without the launcher: `./prepare.sh --game=<disc.iso>` and then `./start.sh`.
 
 `prepare.sh` can be interrupted and run again: the extracted disc, the translated code and every compiled object are
 kept. `ready` in the data folder is written last. It refuses a data folder whose `bin`, `build` or `assets` it did not

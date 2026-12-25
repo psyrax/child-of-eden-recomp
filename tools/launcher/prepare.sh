@@ -27,6 +27,9 @@ have=$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2)
   || fail "Your system is too old: it needs glibc $NEED_GLIBC or newer and has ${have:-none}."
 VERSION=$(cat "$R/BUILD_ID" 2>/dev/null) || fail "The download is incomplete (BUILD_ID is missing). Reinstall the game."
 
+missing=$(LD_LIBRARY_PATH="$R/sdk/lib" ldd "$R"/sdk/lib/*.so 2>/dev/null | awk '/not found/{print $1}' | sort -u | tr '\n' ' ')
+[ -z "$missing" ] || fail "Your system is missing libraries that the game needs: ${missing% }. Install them with your package manager and press Set Up again."
+
 # This script replaces bin/, build/ and assets/ in the data folder: never touch folders that it did not make.
 MARK="$DATA/.child-of-eden-recomp"
 if [ ! -f "$MARK" ]; then
@@ -112,10 +115,12 @@ flags = $base -O3 -DNDEBUG -std=gnu++23 -mcmodel=large -msse4.1 -DIMGUI_USER_CON
 gen = -fasynchronous-unwind-tables -g0
 rule cxx
   command = toolchain/bin/clang++ $flags $extra -MD -MF $out.d -c $in -o $out
+  description = $out
   depfile = $out.d
   deps = gcc
 rule link
   command = toolchain/bin/clang++ $base -O3 --ld-path=toolchain/bin/ld.lld -Wl,--no-relax @$out.rsp -o $out '-Wl,-rpath,$$ORIGIN' $libs && tools/eden-prep sort-eh-frame $out
+  description = link $out
   rspfile = $out.rsp
   rspfile_content = $in
 build obj/pch.pch: cxx project/generated/default/eden_pch.h
@@ -130,7 +135,7 @@ N
     o="obj/host/$(basename "$f").o"; objs+=" $o"
     printf 'build %s: cxx %s\n  extra = -DREXGLUE_BUILD_CONFIG=\\"Release\\"\n' "$o" "$f"
   done
-  printf 'build eden: link%s\n  libs = sdk/lib/librexxenos.a sdk/lib/libxxhash.a sdk/lib/librexxam.so sdk/lib/librexxbdm.so sdk/lib/librexapp.so sdk/lib/librexkernel.so sdk/lib/librexppc.so sdk/lib/librexbase.so -Wl,-rpath-link,sdk/lib\ndefault eden\n' "$objs"
+  printf 'build eden: link%s\n  libs = sdk/lib/librexxenos.a sdk/lib/librexxam.so sdk/lib/librexxbdm.so sdk/lib/librexapp.so sdk/lib/librexkernel.so sdk/lib/librexppc.so sdk/lib/librexbase.so -Wl,-rpath-link,sdk/lib\ndefault eden\n' "$objs"
 } > build.ninja.new || fail "Cannot write to $B. Is the disk full?"
 mv build.ninja.new build.ninja
 say 0.25 "Compiling the game (this takes a while)"
