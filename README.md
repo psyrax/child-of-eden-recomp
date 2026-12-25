@@ -20,7 +20,9 @@ against its Xenia-derived runtime, which renders with Vulkan. No emulator runs a
 the open-source runtime, a hook file, a launcher, test tooling and documentation. To build anything playable you
 need **your own legally obtained copy of the game** (an Xbox 360 disc image). Nothing here downloads the game, and
 the output of the build — the recompiled executable and the package around it — contains game code and data and
-**must not be redistributed**. There are no binary releases, for the same reason.
+**must not be redistributed**. For the same reason, no release contains a playable game: the Linux package for
+[Recomp Launcher](tools/launcher/README.md) holds only the runtime and the tools, and builds the game on your machine
+from your disc image.
 
 This project is not affiliated with or endorsed by Q Entertainment, Ubisoft or Microsoft.
 
@@ -86,8 +88,9 @@ The full list, with the reason for each item, is in the [wiki](../../wiki/TODO).
 
 ## Releases
 
-Releases are source-only snapshots of this repository (scripts, patches, hooks and docs). There are no binary
-releases and there will not be: the build output contains game code and data.
+Releases are snapshots of this repository (scripts, patches, hooks and docs). Since v0.3.0 they also have a Linux
+package that builds the game on your machine from your own disc image ([tools/launcher](tools/launcher/README.md)).
+There are no releases of the built game and there will not be: it contains game code and data.
 See [Releases](../../releases).
 
 ## How it works

@@ -7,7 +7,8 @@ patched rexglue-sdk (prebuilt), its codegen tool, our hooks, and a portable clan
 | File | What it does |
 |---|---|
 | `toolchain.Dockerfile` | clang, lld and ninja from source at pinned commits, on Ubuntu 24.04 (glibc 2.39) |
-| `build_release.sh` | builds the SDK and assembles `work/launcher/release`; `--archive` also makes the `.tar.xz` |
+| `build_release.sh` | builds the SDK and assembles `work/launcher/release`; `--archive` also makes the `.tar.xz` and the SDK source archive that must be published with it |
+| `collect_licenses.sh` | the notices of everything in the release, and `SOURCES.txt` |
 | `check_release.sh` | fails if a release folder has game files, XEX files or translated functions |
 | `prepare.sh` | setup step on the player's machine: check disc, extract, translate, compile, link |
 | `eden_prep.cpp` | small helper: reads disc images and sorts `.eh_frame_hdr`, so the player needs no Python |

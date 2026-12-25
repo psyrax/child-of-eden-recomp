@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the launcher release (Linux x86_64) into work/launcher/release and, with --archive, a .tar.xz next to it.
+# Builds the launcher release (Linux x86_64) into work/launcher/release and, with --archive, a .tar.xz next to it and the SDK source it was built from.
 # The release has NO game data and no code derived from the game: prepare.sh makes those on the player's machine.
 # Needs Docker or Podman, work/rexglue-sdk (tools/build/setup_sdk.sh) and the image eden-recomp:launcher-toolchain
 # (tools/launcher/toolchain.Dockerfile). Usage: build_release.sh [--dry-run] [--archive]
@@ -29,14 +29,13 @@ find "$R/sdk/lib" -maxdepth 1 -name "*.so*" -type f -exec "$R/tools/eden-prep" s
 echo "== sysroot $(date +%T)"
 S="$R/sysroot"; mkdir -p "$S/usr/lib64" "$R/licenses"
 P="libc6-dev linux-libc-dev libstdc++-14-dev libgcc-14-dev libc6 libgcc-s1 libstdc++6"
-for p in $P; do cp /usr/share/doc/$p/copyright "$R/licenses/$p.txt"; done
 dpkg -L $P | sed "s#^/lib#/usr/lib#" | grep -E "^/usr/(include|lib|lib64)/" | grep -vE "/(gconv|audit|locale)/|/lib(a|hwa|l|t|ub)san|/ld-linux" | sort -u \
   | while read -r f; do if [ -f "$f" ] || [ -L "$f" ]; then mkdir -p "$S$(dirname "$f")"; cp -a "$f" "$S$f"; fi; done
 ln -s usr/lib "$S/lib"; ln -s usr/lib64 "$S/lib64"
 cp -L /lib64/ld-linux-x86-64.so.2 "$S/usr/lib64/"
 echo "== assemble $(date +%T)"
 cp -a /opt/toolchain "$R/toolchain"; mv "$R/toolchain/licenses/"* "$R/licenses/"; rmdir "$R/toolchain/licenses"
-cp /sdk/LICENSE "$R/licenses/rexglue-sdk.txt"; cp /repo/LICENSE "$R/LICENSE"
+/repo/tools/launcher/collect_licenses.sh /sdk "$R/licenses"; cp /repo/LICENSE "$R/LICENSE"
 mkdir "$R/game"; cp -r /repo/game/src /repo/game/eden_manifest.toml "$R/game/"
 cp /repo/tools/launcher/{prepare.sh,start.sh,recomplauncher.json} /repo/tools/package/play.sh "$R/"
 chmod 755 "$R"/*.sh
@@ -47,5 +46,9 @@ echo "== done $(date +%T): $(cat "$R/BUILD_ID")"; du -sh "$R" "$R"/*
 if [ $ARCHIVE = 1 ]; then
   out="$L/child-of-eden-recomp-linux-x86_64.tar.xz"
   tar -C "$L" --transform 's#^release#child-of-eden-recomp#' --owner=0 --group=0 -cf - release | xz -T"$JOBS" -6 > "$out.partial" && mv "$out.partial" "$out"
-  ls -la "$out"
+  # The matching source of the SDK binaries (GPL/LGPL parts), without git data, build output and the unused prebuilt binutils.
+  src="$L/child-of-eden-recomp-sdk-source.tar.xz"
+  tar -C "$WORK" --owner=0 --group=0 --exclude=.git --exclude=rexglue-sdk/out --exclude=rexglue-sdk/tools/binutils -cf - rexglue-sdk \
+    | xz -T"$JOBS" -6 > "$src.partial" && mv "$src.partial" "$src"
+  ls -la "$out" "$src"
 fi
