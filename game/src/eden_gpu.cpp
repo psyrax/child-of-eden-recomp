@@ -3,6 +3,7 @@
 
 #include "eden_common.h"
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -62,6 +63,9 @@ REX_HOOK_RAW(sub_82E5DE78) {  // fn::GpuWait_End: closes the wait
 
 REX_HOOK_RAW(sub_82E5DF40) {  // fn::GpuWait_Step
   __imp__sub_82E5DF40(ctx, base);
+  // On exit the runtime asks the thread to stop and, after 2 s, interrupts it only if it is in recompiled code. This loop
+  // calls no kernel import and spends its time asleep here, so without this check the exit hung for many seconds (issue #2).
+  if (ctx.stop_requested && ctx.stop_requested->load(std::memory_order_acquire)) throw rex::ThreadStop{};
   const WaitOpt& o = WaitCfg();
   if (o.sleep_us == 0 || ctx.r3.u32 == 0) return;  // 0 = stop waiting (device lost)
   if (std::chrono::steady_clock::now() - wait_start < std::chrono::microseconds(o.spin_us)) return;

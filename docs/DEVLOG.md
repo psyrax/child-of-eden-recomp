@@ -6,6 +6,23 @@ Paths and script names were mapped to this repository's layout; commit hashes me
 private development history and the local SDK working tree, and do not resolve here. Screenshots, videos and logs
 cited as evidence are not published. For the current state see [ARCHITECTURE.md](ARCHITECTURE.md).
 
+# 2026-12-25: Exit hang (issue #2): our GPU-wait hook never saw the stop request
+
+- **Symptom.** Closing the window left the process running for many seconds (`Guest thread 00000005 ... still running
+  after 2000 ms`); one report ended in SIGABRT after about 24 s.
+- **Cause.** On exit the runtime sets a stop flag, which guest threads check when they call a kernel import or a typed
+  hook. After 2 s it also interrupts the thread every 5 ms, but only if that lands in recompiled code. The D3D wait
+  loop (`sub_82E58A00`) calls no import, and our raw hook on `sub_82E5DF40` spends almost all of its time in
+  `sleep_for`, which is host code, so the interruption was refused until one landed by luck.
+- **Check.** With `EDEN_WAIT_SLEEP_US=0` (no sleep) the same build exited in 2.4-3.2 s.
+- **Fix.** The hook tests `ctx.stop_requested` and throws `rex::ThreadStop`, as the SDK's typed hooks do.
+- **Measured** (Radeon 740M, `WM_DELETE_WINDOW` or SIGTERM): before, 6 exits took 7.8-26.5 s; after, 12 exits took
+  0.3-0.8 s with no "still running" line (start screens, level select and inside Matrix). The 26.5 s one was inside
+  Matrix and logged the line 14 times, the same count as the report.
+- **The SIGABRT came from outside the process.** Its frames are the shutdown wait, not a call to `abort()`; sending
+  SIGABRT from another process during the hang gives the same six `eden`/`librex*` offsets as the report. Who sent it
+  on the reporter's machine is not known (a desktop closing an unresponsive window would fit).
+
 # 2026-12-06/08: Xbox Series X|S port (UWP, Developer Mode; patches xbox-uwp 0001-0015)
 
 - **Why.** To see whether the recompiled game, which already ran on Windows with D3D12, could run as a UWP app on
