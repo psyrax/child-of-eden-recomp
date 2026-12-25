@@ -112,6 +112,34 @@ The generated C++ calls the SDK's implementations of the Xbox 360 kernel, XAM, a
 the GPU through its command ring buffer and the SDK emulates the Xenos command processor on Vulkan, translating
 shaders at run time.
 
+## Getting your disc image
+
+The build needs the files from **your own** copy of the game. Nothing here downloads them, and this project will
+not help you get them from anyone else.
+
+- **A regular PC drive cannot read it.** DVD and Blu-ray drives with stock firmware see only a small video
+  partition on an Xbox 360 disc. The game partition stays hidden, so a failed read is expected and not a fault
+  in your drive.
+- **Recommended: dump the disc with an Xbox 360 that runs homebrew.** Dump it either as a disc image (ISO) or as a
+  plain copy of the disc's files to USB or over the network, then move the result to your PC.
+- **Alternative: a PC DVD drive with Kreon firmware.** Only a few older models can run it, and they are hard to
+  find today. The Redump project's dumping guides list the supported drives.
+
+What the build expects in `work/game` is the disc's file tree: `default.xex` at the top, plus every other file and
+folder with names and letter case unchanged. You can get there two ways:
+
+- **From an ISO:** run `tools/extract/xdvdfs_extract.py`, as in [Build](#build). It copies every file and folder
+  of the disc's file system as is, without filtering, converting or renaming anything.
+- **From a file-level copy:** a copy made on the console gives the same tree, so put it in `work/game` directly
+  and skip the extractor. Only the ISO route has been tested, so please open an issue if a file copy behaves
+  differently.
+
+A "Games on Demand" container, which some console tools produce, is not a file tree and will not work as is.
+
+To check your dump, compare it with the hashes in [docs/FEASIBILITY.md](docs/FEASIBILITY.md): the ISO, and
+`default.xex` on its own, which also works for a file-level copy. Only the "USA, Europe" release has been tested.
+Other releases may build, but the function addresses in `game/` may not match them.
+
 ## Build
 
 Requirements: Linux x86_64, Docker (or Podman with `ENGINE=podman`, untested), about 8 GB of free RAM, roughly
